@@ -2,10 +2,10 @@ import cron from 'node-cron';
 
 import { openRouter } from '..';
 import { reasoningFor, responseText } from './models';
-import { clearConversationToolResults, setSummaryAttempts, setSummarizedAt, setToolResultDigests, getAttachedServers, getConversation, getConversationMessages, getConversationToolResults, getConversationSummariesBySource, getConversationSummary, getSimilarConversationMessages, setConversationMessageEmbeddings, upsertConversation, upsertConversationSummary } from '../data';
+import { clearConversationToolResults, setSummaryAttempts, setSummarizedAt, setToolResultDigests, getAttachedServers, getConversation, getConversationMessages, getConversationToolResults, getConversationSummary, getLatestConversationSummaries, getSimilarConversationMessages, getSimilarConversationSummaries, getVisibleConversationSummaries, setConversationMessageEmbeddings, upsertConversation, upsertConversationSummary } from '../data';
 import { getEmbedding, getEmbeddings } from './chatbot';
 import { ConversationMessageTable, ConversationSummaryTable, ConversationTable, ConversationToolResultTable, SimilarMessage, ToolResultDiscard } from '../types/schema';
-import { dotProduct, estimateTokens, millisToCronSchedule } from '../utils';
+import { estimateTokens, millisToCronSchedule } from '../utils';
 import { MAIN_SOURCE, isAttached } from './context';
 
 const SUMMARY_MODEL = 'deepseek/deepseek-v4.1-flash'; // also writes tool result digests
@@ -63,19 +63,6 @@ function fromSummarySource(summarySource: string): { shared: boolean, source_id:
   return { shared, source_id: source.substring(0, separatorIndex), channel_id: source.substring(separatorIndex + 1) };
 }
 
-// a conversation can have both a local and a shared summary (shared ones were made while sharing was opt-in). keep one per conversation, preferring local, since it has every message
-function preferLocal(summaries: ConversationSummaryTable[]): ConversationSummaryTable[] {
-  const byConversation = new Map<string, ConversationSummaryTable>();
-  summaries.forEach((summary) => {
-    const existing = byConversation.get(summary.conversation_id);
-    if (!existing || (fromSummarySource(existing.source_id).shared && !fromSummarySource(summary.source_id).shared)) {
-      byConversation.set(summary.conversation_id, summary);
-    }
-  });
-
-  return [...byConversation.values()];
-}
-
 /**
  * The sources whose summaries and messages a server's chatbot can be shown: every attached server's (DMs included) if it's attached,
  * or only its own if it's detached, so a detached server's chatbot is contained both ways
@@ -85,14 +72,12 @@ function getVisibleSources(sourceID: string): string[] {
 }
 
 /**
- * Every summary a server's chatbot can be shown: every one from its visible sources, local and shared.
- * One copy per conversation, the local one when there are both. Used for the summaries it's given, and the ones it can search for
+ * Every summary a server's chatbot can be shown: every one from its visible sources, local and shared, in chronological order.
+ * One copy per conversation, the local one when there are both (shared ones were made while sharing was opt-in).
+ * Used for the summaries it can search for. The ones it's given come from getRelevantSummaries
  */
 function getVisibleSummaries(sourceID: string): ConversationSummaryTable[] {
-  return preferLocal(getVisibleSources(sourceID).flatMap((serverID) => [
-    ...getConversationSummariesBySource(serverID),
-    ...getConversationSummariesBySource(`${MAIN_SOURCE}${SOURCE_SEPARATOR}${serverID}`),
-  ]));
+  return getVisibleConversationSummaries(getVisibleSources(sourceID));
 }
 
 // what a discarded dirty result is shown with, since what it did still happened even though its reply isn't the one on screen
@@ -355,27 +340,21 @@ async function summarizeConversation(conversation_id: string): Promise<string | 
 function getRelevantSummaries(conversation: ConversationTable, promptEmbedding: number[] | undefined, k = 8, p = 0.3, n = 10, maxLatestTokens = 20_000): ConversationSummaryTable[] {
   if (!conversation.source_id) return []; // without a source, there's no way to know which summaries are safe to share
 
-  const visible = getVisibleSummaries(conversation.source_id).filter((summary) => summary.conversation_id !== conversation.conversation_id);
+  const sources = getVisibleSources(conversation.source_id);
 
   // always given, regardless of similarity, so the bot remembers what recently happened. newest first, until either limit is reached
   const latestSummaries: ConversationSummaryTable[] = [];
   let latestTokens = 0;
-  for (const summary of [...visible].sort((a, b) => b.timestamp - a.timestamp)) {
+  for (const summary of getLatestConversationSummaries(sources, conversation.conversation_id, n)) {
     const tokens = estimateTokens(summary.summary);
-    if (latestSummaries.length >= n || latestTokens + tokens > maxLatestTokens) break;
+    if (latestTokens + tokens > maxLatestTokens) break;
     latestSummaries.push(summary);
     latestTokens += tokens;
   }
   if (!promptEmbedding) return latestSummaries.reverse();
 
-  const latestIDs = new Set(latestSummaries.map((summary) => summary.conversation_id));
-  const similarSummaries = visible
-    .filter((summary) => !latestIDs.has(summary.conversation_id))
-    .map((summary) => ({ summary, dot: dotProduct(promptEmbedding, summary.embedding ?? []) }))
-    .filter(({ dot }) => dot >= p) // ensure summary has at least p similarity with prompt
-    .sort((a, b) => b.dot - a.dot) // sort by relatedness for slice
-    .slice(0, k) // get top k results. the latest summaries don't count towards this
-    .map(({ summary }) => summary);
+  // the latest don't count towards k. scored by sqlite, so no embeddings are loaded
+  const similarSummaries = getSimilarConversationSummaries(promptEmbedding, sources, conversation.conversation_id, latestSummaries.map((summary) => summary.conversation_id), p, k);
 
   return [...latestSummaries, ...similarSummaries].sort((a, b) => a.timestamp - b.timestamp); // chronological order for use
 }
@@ -460,11 +439,5 @@ function toBlob(vector: number[] | undefined) {
   const f32 = Float32Array.from(vector);
   return Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
 }
-function fromBlob(blob: Buffer | undefined) {
-  if (!blob) return undefined;
-  // slice() copies into a fresh ArrayBuffer, which guarantees 4-byte alignment
-  const f32 = new Float32Array(blob.buffer.slice(blob.byteOffset, blob.byteOffset + blob.byteLength));
-  return Array.from(f32);
-}
 
-export { PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getVisibleSources, getVisibleSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob, fromBlob };
+export { PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getVisibleSources, getVisibleSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob };

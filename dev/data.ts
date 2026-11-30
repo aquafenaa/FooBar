@@ -8,7 +8,8 @@ import { readFileSync } from 'fs';
 import { AutomaticResponseTable, ReminderTable, HeartbeatTable, McpServerTable, CounterTable, ChatbotSubscriberTable, ChatbotTable, ChatbotPromptTable, HeartBoardEmojiTable, HeartBoardMessageTable, HeartBoardTable, SavedAnonymizedChat, ServerTable, VoicePingInputTable, VoicePingTable, MemoryTable, ConversationTable, ConversationMessageTable, SimilarMessage, UserTable, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable } from './types/schema';
 import { ConfigData, ServerConfig, ServerData } from './types/bot';
 import { getBaseSystemPrompt } from './chatbot/prompts';
-import { fromBlob, SOURCE_SEPARATOR, toBlob } from './chatbot/conversation';
+import { SOURCE_SEPARATOR, toBlob } from './chatbot/conversation';
+import { MAIN_SOURCE } from './chatbot/context';
 
 const schemaPath = path.join(__dirname, '../data/seed/schema.sql');
 const schema = readFileSync(schemaPath, 'utf-8');
@@ -367,22 +368,24 @@ function getConversationTokenCount(conversation_id: string): number {
 }
 
 // ==================== ConversationSummary ====================
+// every column but the embedding, which only sqlite reads (see getSimilarConversationSummaries), and is large
+const SUMMARY_COLUMNS = 'conversation_id, source_id, summary, timestamp';
 function toConversationSummary(row: any): ConversationSummaryTable {
   return {
     conversation_id: row.conversation_id,
     source_id: row.source_id,
     summary: row.summary,
     timestamp: row.timestamp,
-    embedding: fromBlob(row.embedding),
+    embedding: undefined,
   };
 }
 // NOTE: a conversation can have two summaries: its local one (`{server}#{channel}`), and the copy shared between servers (`main#{server}#{channel}`)
 function getConversationSummary(conversation_id: string, source_id: string): ConversationSummaryTable | undefined {
-  const summary = db.prepare('SELECT * FROM ConversationSummary WHERE conversation_id = ? AND source_id = ?').get(conversation_id, source_id);
+  const summary = db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM ConversationSummary WHERE conversation_id = ? AND source_id = ?`).get(conversation_id, source_id);
   return summary ? toConversationSummary(summary) : undefined;
 }
 function getConversationSummaries(): ConversationSummaryTable[] {
-  return db.prepare('SELECT * FROM ConversationSummary ORDER BY timestamp ASC').all().map(toConversationSummary);
+  return db.prepare(`SELECT ${SUMMARY_COLUMNS} FROM ConversationSummary ORDER BY timestamp ASC`).all().map(toConversationSummary);
 }
 /**
  * Every summary whose source_id is, or starts with, the given source. e.g.
@@ -391,15 +394,67 @@ function getConversationSummaries(): ConversationSummaryTable[] {
 function getConversationSummariesBySource(source_id: string): ConversationSummaryTable[] {
   // matches `{source_id}` exactly, or `{source_id}#...`. substr instead of LIKE, so '_' and '%' in post paths aren't wildcards
   return db.prepare(`
-    SELECT * FROM ConversationSummary
+    SELECT ${SUMMARY_COLUMNS} FROM ConversationSummary
     WHERE source_id = ? OR substr(source_id, 1, length(?) + 1) = ? || ?
     ORDER BY timestamp ASC
   `).all(source_id, source_id, source_id, SOURCE_SEPARATOR).map(toConversationSummary);
 }
-// the n most recent summaries from one summary source (`{server_id}#{channel_id}` on discord), in chronological order
-function getLatestConversationSummaries(summarySource: string, n: number): ConversationSummaryTable[] {
-  return db.prepare('SELECT * FROM ConversationSummary WHERE source_id = ? ORDER BY timestamp DESC LIMIT ?')
-    .all(summarySource, n).map(toConversationSummary).reverse();
+
+/**
+ * A `visible` CTE of the summaries from any of the given servers, local (`{server}`, `{server}#...`) or shared (`main#{server}`, `main#{server}#...`),
+ * leaving out one conversation's. One row per conversation: the local copy when there are both, since it has every message.
+ * Returned with its parameters, which come before any of the query's own
+ */
+function visibleSummariesCTE(server_ids: string[], exclude_conversation_id: string | undefined): { sql: string, params: unknown[] } {
+  const sharedPrefix = `${MAIN_SOURCE}${SOURCE_SEPARATOR}`;
+  const sources = server_ids.flatMap((id) => [id, `${sharedPrefix}${id}`]);
+  // substr instead of LIKE, so '_' and '%' in post paths aren't wildcards
+  const matches = sources.map(() => '(source_id = ? OR substr(source_id, 1, length(?) + 1) = ? || ?)').join(' OR ');
+  return {
+    sql: `
+      WITH copies AS (
+        SELECT *, ROW_NUMBER() OVER (
+          PARTITION BY conversation_id
+          ORDER BY substr(source_id, 1, length(?)) = ? -- local (0) before shared (1)
+        ) AS copy
+        FROM ConversationSummary
+        WHERE (${matches}) AND conversation_id IS NOT ?
+      ),
+      visible AS (SELECT * FROM copies WHERE copy = 1)`,
+    params: [sharedPrefix, sharedPrefix, ...sources.flatMap((source) => [source, source, source, SOURCE_SEPARATOR]), exclude_conversation_id ?? null],
+  };
+}
+// every visible summary (see visibleSummariesCTE), in chronological order
+function getVisibleConversationSummaries(server_ids: string[], exclude_conversation_id?: string): ConversationSummaryTable[] {
+  if (server_ids.length === 0) return [];
+  const { sql, params } = visibleSummariesCTE(server_ids, exclude_conversation_id);
+  return db.prepare(`${sql} SELECT ${SUMMARY_COLUMNS} FROM visible ORDER BY timestamp ASC`).all(...params).map(toConversationSummary);
+}
+// the n most recent visible summaries (see visibleSummariesCTE), newest first
+function getLatestConversationSummaries(server_ids: string[], exclude_conversation_id: string | undefined, n: number): ConversationSummaryTable[] {
+  if (server_ids.length === 0 || n <= 0) return [];
+  const { sql, params } = visibleSummariesCTE(server_ids, exclude_conversation_id);
+  return db.prepare(`${sql} SELECT ${SUMMARY_COLUMNS} FROM visible ORDER BY timestamp DESC LIMIT ?`).all(...params, n).map(toConversationSummary);
+}
+/**
+ * The k visible summaries (see visibleSummariesCTE) most similar to an embedding, at least min similar, most similar first.
+ * The local copy is picked before scoring, so a shared copy never stands in for it. Leaves out the conversations in exclude_ids.
+ * The similarity is computed by sqlite-vec, so no embedding leaves the database
+ */
+function getSimilarConversationSummaries(embedding: number[], server_ids: string[], exclude_conversation_id: string | undefined, exclude_ids: string[], min: number, k: number): ConversationSummaryTable[] {
+  if (server_ids.length === 0 || embedding.length === 0 || k <= 0) return [];
+  const { sql, params } = visibleSummariesCTE(server_ids, exclude_conversation_id);
+  return db.prepare(`${sql}
+    SELECT ${SUMMARY_COLUMNS} FROM (
+      SELECT *, 1 - vec_distance_cosine(embedding, ?) AS similarity
+      FROM visible
+      WHERE embedding IS NOT NULL
+        ${exclude_ids.length > 0 ? `AND conversation_id NOT IN (${exclude_ids.map(() => '?').join(', ')})` : ''}
+    )
+    WHERE similarity >= ?
+    ORDER BY similarity DESC
+    LIMIT ?
+  `).all(...params, toBlob(embedding), ...exclude_ids, min, k).map(toConversationSummary);
 }
 function upsertConversationSummary(summary: ConversationSummaryTable): void {
   db.prepare(`
@@ -408,7 +463,7 @@ function upsertConversationSummary(summary: ConversationSummaryTable): void {
     ON CONFLICT(conversation_id, source_id) DO UPDATE SET
       summary = excluded.summary,
       timestamp = excluded.timestamp,
-      embedding = excluded.embedding
+      embedding = COALESCE(excluded.embedding, embedding) -- reads don't load it, so an upsert without one keeps the old one
   `).run(summary.conversation_id, summary.source_id, summary.summary, summary.timestamp, toBlob(summary.embedding) ?? null);
 }
 function deleteConversationSummary(conversation_id: string, source_id: string): void {
@@ -1131,7 +1186,7 @@ export {
   getConversationMessages, insertConversationMessage, setConversationMessageEmbeddings, getSimilarConversationMessages, isConversationMessage, updateConversationMessageContent, deleteConversationMessageByID, deleteConversationMessage, clearConversationMessages, getConversationTokenCount,
   insertConversationFile, getConversationFiles,
   getMemory, getMemoriesBySource, upsertMemory, deleteMemory,
-  getConversationSummary, getConversationSummaries, getConversationSummariesBySource, getLatestConversationSummaries, upsertConversationSummary, deleteConversationSummary,
+  getConversationSummary, getConversationSummaries, getConversationSummariesBySource, getVisibleConversationSummaries, getLatestConversationSummaries, getSimilarConversationSummaries, upsertConversationSummary, deleteConversationSummary,
   getNextUserRef, getIndexUser, getIndexUsers, insertIndexUser, resolveUserRef, deleteIndexUser,
   getConversationToolResults, insertConversationToolResult, setToolResultsDiscarded, setToolResultDigests, clearConversationToolResults,
   getNextMessageRef, getIndexMessage, getIndexMessages, insertIndexMessage, resolveMessageRef, deleteIndexMessage,

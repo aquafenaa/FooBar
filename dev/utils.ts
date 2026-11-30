@@ -44,17 +44,6 @@ async function sendReminder(outputChannel: Channel, serverID: string, reminderNa
   }
 }
 
-function dotProduct(vecA: number[], vecB: number[]) {
-  if (vecA.length === 0 || vecB.length === 0) return 0;
-
-  let sum = 0;
-  for (let i = 0; i < vecA.length; i++) {
-    sum += vecA[i] * vecB[i];
-  }
-
-  return sum;
-}
-
 function estimateTokens(text: string): number {
   return localEncoder.encode(text).length;
 }
@@ -91,4 +80,4 @@ function splitPoint(window: string, inCode: boolean): number {
   return window.length; // hard cut as a last resort
 }
 
-export { discordToDate, dateToCron, millisToCronSchedule, inputToSchedule, sendReminder, dotProduct, estimateTokens, safeFetch, trackFence, splitPoint };
+export { discordToDate, dateToCron, millisToCronSchedule, inputToSchedule, sendReminder, estimateTokens, safeFetch, trackFence, splitPoint };
