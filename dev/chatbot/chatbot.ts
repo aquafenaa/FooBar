@@ -7,7 +7,7 @@ import { ToolDefault, getChatbot, getEnabledTools, getConversationByChannel, get
 import { ChatbotTable, ConversationMessageTable, ConversationTable, ConversationToolResultTable, HeartbeatTable } from '../types/schema';
 import { estimateTokens, millisToCronSchedule, safeFetch, splitPoint, trackFence } from '../utils';
 import { discordClient, openRouter } from '..';
-import { PromptToolResult, compactToolResults, endConversation, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
+import { MAX_EMBED_LENGTH, PromptToolResult, compactToolResults, endConversation, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
 import localTools, { LocalTool } from './tools';
 import { getVisibleMemories, isAttached } from './context';
 import { AUTO_EFFORT, judgeEffort } from './effort';
@@ -122,6 +122,28 @@ function parseToolInput(args: string): any {
 }
 
 const EMBEDDING_MODEL = 'openai/text-embedding-3-small';
+const SIMILARITY_QUERY_MESSAGES = 5; // the latest messages embedded together to find relevant summaries and past messages
+
+/**
+ * The text embedded to find relevant summaries and past messages: the conversation's last SIMILARITY_QUERY_MESSAGES messages
+ * (fewer if it's new), with a heartbeat's prompt counting as the newest, plus the replied-to message if it isn't among them.
+ * Contents only, oldest first, one per line, the way past messages are embedded, so names don't skew it towards one person.
+ * Cut from the start past MAX_EMBED_LENGTH, so the newest are the ones kept
+ */
+function similarityQuery(context: ConversationMessageTable[], heartbeatMessage?: ConversationMessageTable, referenced?: ConversationMessageTable): string {
+  // not sorted yet at this point, and discord gives its context newest first
+  const recent = [...context, ...(heartbeatMessage ? [heartbeatMessage] : [])]
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .slice(-SIMILARITY_QUERY_MESSAGES);
+  if (referenced && !recent.some((msg) => msg.message_id === referenced.message_id)) recent.push(referenced);
+
+  const text = recent
+    .sort((a, b) => a.timestamp - b.timestamp)
+    .map((msg) => msg.message_content.trim())
+    .filter(Boolean)
+    .join('\n');
+  return text.length > MAX_EMBED_LENGTH ? text.slice(-MAX_EMBED_LENGTH) : text;
+}
 
 async function getEmbedding(text: string): Promise<number[]> {
   return (await getEmbeddings([text]))[0];
@@ -957,23 +979,6 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   };
   if (heartbeatMessage) insertConversationMessage(heartbeatMessage);
 
-  // summaries and past messages are found by similarity to what's being answered: the user's message, or the heartbeat's prompt
-  const promptMessage = (userConvoMessage ?? heartbeatMessage)!;
-  // they're a nice-to-have, so a failed embedding call shouldn't stop the reply. the latest summaries are still given without it
-  const promptEmbedding = await getEmbedding(promptMessage.message_content).catch((error) => {
-    console.error(error);
-    return undefined;
-  });
-  const relevantSummaries = getRelevantSummaries(conversation, promptEmbedding);
-  const relevantMessages = (() => {
-    try {
-      return getRelevantMessages(conversation, promptEmbedding);
-    } catch (error) {
-      console.error(error);
-      return [];
-    }
-  })();
-
   // add the referenced message to beginning of context if it isn't already included
   let referenceMessage: ConversationMessageTable | undefined;
 
@@ -991,6 +996,26 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
       };
     }
   }
+
+  // what's being answered: the user's message, or the heartbeat's prompt
+  const promptMessage = (userConvoMessage ?? heartbeatMessage)!;
+  // summaries and past messages are found by similarity to it, padded with what led up to it:
+  // the last few messages of the conversation (or the heartbeat's prompt, which is kept out of it), plus the message being replied to
+  const embeddingQuery = similarityQuery(conversationContext, heartbeatMessage, referenceMessage ?? conversationContext.find((msg) => msg.message_id === messageReference?.id));
+  // they're a nice-to-have, so a failed embedding call shouldn't stop the reply. the latest summaries are still given without it
+  const promptEmbedding = await getEmbedding(embeddingQuery).catch((error) => {
+    console.error(error);
+    return undefined;
+  });
+  const relevantSummaries = getRelevantSummaries(conversation, promptEmbedding);
+  const relevantMessages = (() => {
+    try {
+      return getRelevantMessages(conversation, promptEmbedding);
+    } catch (error) {
+      console.error(error);
+      return [];
+    }
+  })();
 
   // sort by chronological order
   conversationContext.sort((msg1, msg2) => msg1.timestamp - msg2.timestamp);

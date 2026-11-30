@@ -440,4 +440,4 @@ function toBlob(vector: number[] | undefined) {
   return Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
 }
 
-export { PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getVisibleSources, getVisibleSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob };
+export { MAX_EMBED_LENGTH, PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getVisibleSources, getVisibleSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob };
