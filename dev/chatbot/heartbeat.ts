@@ -3,7 +3,7 @@ import cron from 'node-cron';
 import { Snowflake, SnowflakeUtil } from 'discord.js';
 
 import { discordClient } from '..';
-import { deleteConversation, deleteHeartbeat, getChatbot, getConversationMessages, getHeartbeat, getHeartbeatsByServer, insertConversationMessage } from '../data';
+import { deleteConversation, deleteHeartbeat, getChatbot, getConversationMessages, getHeartbeat, getHeartbeatsByServer, insertConversationMessage, upsertDiscordUser } from '../data';
 import { HeartbeatTable } from '../types/schema';
 import { estimateTokens } from '../utils';
 import { chatbotMentions, generateReply, isAllowedServer } from './chatbot';
@@ -95,6 +95,7 @@ async function runHeartbeat(serverID: Snowflake, heartbeatName: string, triggere
           role: 'assistant',
           author_id: discordClient.user!.id,
           author_name: discordClient.user!.displayName,
+          user_id: upsertDiscordUser(discordClient.user!),
           timestamp: Date.now(),
           message_content: reply,
           token_count: estimateTokens(reply),
@@ -112,6 +113,7 @@ async function runHeartbeat(serverID: Snowflake, heartbeatName: string, triggere
         role: 'assistant',
         author_id: sent.author.id,
         author_name: sent.author.displayName,
+        user_id: upsertDiscordUser(sent.author),
         timestamp: sent.createdTimestamp,
         message_content: chunk,
         token_count: estimateTokens(chunk),

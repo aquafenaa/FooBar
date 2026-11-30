@@ -25,7 +25,7 @@ import { addChatbotSubscriber, addReminder, deleteAllHeartBoardEmojis, deleteAll
   deleteConversationSummary, deleteHeartBoard, deleteConversation, deleteReminder, deleteVoicePing, getConversationsBySource, getAutomaticResponse, getAutomaticResponsesByServer, getChatbot,
   deleteCounter, deleteMemory, getConversationByChannel, getCounter, getCountersByServer, incrementCounter, insertCounter, setCounterValue, getConversationSummariesBySource, getHeartBoard, upsertMemory, getHeartBoardEmojis, getHeartBoardsByServer, getReminder, getRemindersByServer, getVoicePing,
   getVoicePingInputs, getVoicePingsByServer, insertAutomaticResponse, insertHeartBoard, insertHeartBoardEmoji,
-  insertVoicePing, insertVoicePingInput, isChatbotSubscriber, getChatbotSubscriber, setChatbotSubscriberCrossServer, removeChatbotSubscriber, updateAutomaticResponse,
+  insertVoicePing, insertVoicePingInput, isChatbotSubscriber, getChatbotSubscriber, removeChatbotSubscriber, updateAutomaticResponse,
   updateHeartBoard, updateReminder, updateVoicePing, upsertChatbot, upsertConversationSummary,
   getHeartbeat, getHeartbeatsByServer, insertHeartbeat, updateHeartbeat, getMcpServer, getMcpServersByServer,
   getPrompt, getPrompts, upsertPrompt, deletePrompt, getEnabledTools, setToolsEnabled } from './data';
@@ -913,8 +913,8 @@ const ChatbotCommand: ConfigCommand = {
       upsertChatbot(chatbot);
       interaction.reply({
         content: detachOption
-          ? 'Detached! The chatbot will only use this server\'s memories and summaries. Ones already shared stay shared.'
-          : 'Attached! The chatbot now shares memories and summaries with other servers, for users who opt in with /subscribe.',
+          ? 'Detached! The chatbot will only use this server\'s memories, summaries and past messages, and other servers can\'t see this server\'s. Memories already shared stay shared.'
+          : 'Attached! The chatbot now shares memories, summaries and past messages with every other attached server.',
         flags: MessageFlags.Ephemeral,
       });
       return;
@@ -1053,36 +1053,17 @@ const ChatbotCommand: ConfigCommand = {
 
 // have to have these commands separate from Chatbot, as anyone may use this command, and i cannot change perms between subcommands.
 const SubscribeCommand: Command = {
-  data: new SlashCommandBuilder().setName('subscribe').setDescription('Subscribe to the chatbot, allowing it to reply and talk to you.')
-    .addBooleanOption((shareOption) => shareOption.setName('share-across-servers')
-      .setDescription('Let the chatbot remember your conversations here in other servers too. Defaults to False')),
+  data: new SlashCommandBuilder().setName('subscribe').setDescription('Subscribe to the chatbot, allowing it to reply and talk to you.'),
   async execute(interaction: ChatInputCommandInteraction, serverID: Snowflake) {
     const userID = interaction.user.id;
-    const shareOption = interaction.options.getBoolean('share-across-servers');
-    const subscriber = getChatbotSubscriber(serverID, userID);
 
-    // already subscribed, so the only thing to do is change whether they share
-    if (subscriber) {
-      if (shareOption === null || shareOption === subscriber.cross_server) {
-        interaction.reply({
-          content: `You are already subscribed${subscriber.cross_server ? ', and sharing across servers' : ''}!`,
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
-
-      setChatbotSubscriberCrossServer(serverID, userID, shareOption);
-      interaction.reply({
-        content: shareOption
-          ? 'You\'re now sharing across servers! Your future conversations here can be remembered in other servers.'
-          : 'You\'ve stopped sharing across servers. Your future conversations here will stay in this server.',
-        flags: MessageFlags.Ephemeral,
-      });
+    if (getChatbotSubscriber(serverID, userID)) {
+      interaction.reply({ content: 'You are already subscribed!', flags: MessageFlags.Ephemeral });
       return;
     }
 
-    addChatbotSubscriber(serverID, userID, shareOption ?? false);
-    interaction.reply({ content: `Successfully subscribed you${shareOption ? ', and shared across servers' : ''}!`, flags: MessageFlags.Ephemeral });
+    addChatbotSubscriber(serverID, userID);
+    interaction.reply({ content: 'Successfully subscribed you!', flags: MessageFlags.Ephemeral });
   },
 };
 const UnsubscribeCommand: Command = {

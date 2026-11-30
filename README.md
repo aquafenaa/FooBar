@@ -9,12 +9,12 @@ A Discord bot written in TypeScript. It began in 2023 as a set of utilities for 
 ## Highlights
 
 - **An agent loop with more than 40 tools.** The model can read and search channels, send messages and embeds, manage reminders and counters, search the web, fetch URLs, look at images, use Bluesky, and run shell commands in a sandbox. It can make up to 50 model calls per reply.
-- **Memory that stays within a budget.** Conversations are capped at about 10k tokens. When a conversation ends, a smaller model summarizes it. The summary is embedded, and later replies pull in the summaries most similar to the current message (top-k by embedding similarity). Older tool results are shrunk to short "digests" so the prompt doesn't keep growing.
+- **Memory that stays within a budget.** Conversations are capped at about 10k tokens. When a conversation ends, a smaller model summarizes it. The summary and the conversation's messages are embedded. Later replies get the 10 latest summaries, the summaries most similar to the current message, and a weighted sample of similar past messages, found by cosine similarity inside SQLite (sqlite-vec). Older tool results are shrunk to short "digests" so the prompt doesn't keep growing.
 - **Reasoning effort chosen per message.** Before each reply, the bot sends four typed yes/no questions about the message to a fast classifier ([TypeSafe's Jev](https://typesafe.ai)): is it casual, does it take several steps, does it need careful reasoning, would a mistake be costly? The calibrated probabilities set the model's reasoning effort, so small talk is cheap and hard questions get more thought. The request has a 3-second timeout, and if it fails the bot uses the default effort.
 - **Sandboxed code execution.** Shell commands run through `docker exec` in a container with a read-only root filesystem, all capabilities dropped, `no-new-privileges`, and limits on memory, CPU, and process count. The bot can also host its own website from the sandbox. A Caddy reverse proxy handles HTTPS and blocks dotfiles, scripts, and logs from being served.
 - **MCP client.** Server admins can connect remote MCP servers with `/mcp`, and their tools appear next to the built-in ones. Connections are shared between replies, and private, loopback, and link-local addresses are refused so the bot can't be pointed at its own host's services (SSRF protection).
 - **Discord-native UX.** Each reply has 🔄 retry and ◀️ ▶️ buttons to switch between versions. While a reply is being written, a status message shows which tools are being used and has **Stop** (answer now) and **Cancel** buttons. Admins choose tool groups with a modal of checkboxes.
-- **Opt-in and private by default.** Users must `/subscribe` before the bot reads or replies to them. Sharing context across servers needs both the server and every user in the conversation to opt in. Tools that read channels only see channels everyone in the server can see.
+- **Opt-in and private by default.** Users must `/subscribe` before the bot reads or replies to them. Servers share memories, summaries and past messages with each other unless they're detached with `/chatbot detach`, which keeps one fully separate. Tools that read channels only see channels everyone in the server can see.
 
 ## Features
 
@@ -38,13 +38,13 @@ A Discord bot written in TypeScript. It began in 2023 as a set of utilities for 
 
 **How a reply works:**
 1. Load the recent conversation and add the replied-to message if it's missing
-2. Embed the prompt and fetch the most similar past summaries
+2. Embed the prompt and fetch the latest and most similar past summaries, and similar past messages
 3. Load memories, and caption any images
 4. Choose the reasoning effort for this message
 5. Call the model with the enabled tools, plus each connected MCP server's tools
 6. Run the tool calls and loop, updating the status message as it goes
 7. Send the reply with its buttons, and save the messages and tool results
-8. When the conversation runs past its token budget or expires, summarize it, embed the summary, and clear the messages
+8. When the conversation runs past its token budget or expires, summarize it, embed the summary and messages, and clear the tool results
 
 ## Design decisions
 

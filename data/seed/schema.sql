@@ -1,7 +1,14 @@
+-- one person, across platforms. user_id is our own, so a discord account and a bluesky account can be the same user
 CREATE TABLE IF NOT EXISTS User(
-  user_id VARCHAR(20) PRIMARY KEY,
-  user_name VARCHAR(40) NOT NULL,
-  user_display VARCHAR(40)
+  user_id INTEGER PRIMARY KEY,
+
+  discord_id VARCHAR(20) UNIQUE,
+  discord_name VARCHAR(40), -- username
+  discord_display VARCHAR(40), -- display name
+
+  bluesky_did VARCHAR(100) UNIQUE, -- e.g. did:plc:...
+  bluesky_handle VARCHAR(253),
+  bluesky_display VARCHAR(64)
 );
 
 CREATE TABLE IF NOT EXISTS Server(
@@ -19,7 +26,7 @@ CREATE TABLE IF NOT EXISTS Message(
   channel_id VARCHAR(20) NOT NULL REFERENCES Channel(channel_id) ON DELETE CASCADE,
   message_id VARCHAR(20) PRIMARY KEY,
 
-  author_id VARCHAR(20) NOT NULL REFERENCES User(user_id)
+  author_id INTEGER NOT NULL REFERENCES User(user_id)
 );
 
 CREATE TABLE IF NOT EXISTS HeartBoard(
@@ -103,7 +110,6 @@ CREATE TABLE IF NOT EXISTS ChatbotPrompt(
 CREATE TABLE IF NOT EXISTS ChatbotSubscriber(
   server_id VARCHAR(20) REFERENCES Server(server_id) ON DELETE CASCADE,
   user_id VARCHAR(20),
-  cross_server BOOLEAN,
 
   PRIMARY KEY(server_id, user_id)
 );
@@ -131,7 +137,8 @@ CREATE TABLE IF NOT EXISTS Conversation(
   channel_id VARCHAR(50),
   source_id VARCHAR(50),
   expires_at INTEGER NOT NULL,
-  summary_attempts INTEGER
+  summary_attempts INTEGER,
+  summarized_at INTEGER -- when it was last summarized. its messages are kept, so this stops it being summarized again
 );
 CREATE TABLE IF NOT EXISTS ConversationMessage(
   conversation_id VARCHAR(50) NOT NULL REFERENCES Conversation(conversation_id) ON DELETE CASCADE,
@@ -142,10 +149,12 @@ CREATE TABLE IF NOT EXISTS ConversationMessage(
 
   author_name VARCHAR(40) NOT NULL,
   author_id VARCHAR(50) NOT NULL,
+  user_id INTEGER REFERENCES User(user_id) ON DELETE SET NULL, -- the author, if they're a person or the bot (not a heartbeat)
 
   role VARCHAR (9),
   message_content TEXT,
   timestamp INTEGER,
+  embedding BLOB, -- written when the conversation is summarized, so past messages can be found by similarity
 
   PRIMARY KEY (conversation_id, message_id)
 );

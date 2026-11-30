@@ -3,7 +3,7 @@ import cron from 'node-cron';
 import { AnyThreadChannel, ChannelType, DMChannel, Embed, EmbedBuilder, Guild, GuildBasedChannel, GuildMember, GuildTextBasedChannel, Message, PermissionFlagsBits, Role, Snowflake } from 'discord.js';
 
 import { discordClient } from '..';
-import { addReminder, deleteCounter, deleteMemory, deleteReminder, getCounter, getCountersByServer, getHeartbeat, getHeartbeatsByServer, insertHeartbeat, updateHeartbeat, getIndexChannel, getNextChannelRef, insertIndexChannel, getIndexUser, getNextUserRef, insertIndexUser, getIndexRole, getNextRoleRef, insertIndexRole, resolveRoleRef, getReminder, getRemindersByServer, getServer, incrementCounter, insertCounter, insertConversationMessage, setCounterValue, resolveChannelRef, resolveMessageRef, resolveUserRef, updateReminder, upsertMemory } from '../data';
+import { addReminder, deleteCounter, deleteMemory, deleteReminder, getCounter, getCountersByServer, getHeartbeat, getHeartbeatsByServer, insertHeartbeat, updateHeartbeat, getIndexChannel, getNextChannelRef, insertIndexChannel, getIndexUser, getNextUserRef, insertIndexUser, getIndexRole, getNextRoleRef, insertIndexRole, resolveRoleRef, getReminder, getRemindersByServer, getServer, incrementCounter, insertCounter, insertConversationMessage, setCounterValue, resolveChannelRef, resolveMessageRef, resolveUserRef, updateReminder, upsertMemory, upsertDiscordUser } from '../data';
 import { HeartbeatTable, MemoryTable, ReminderTable } from '../types/schema';
 import { estimateTokens, safeFetch, sendReminder } from '../utils';
 import { chatbotMentions, formatReactions, formatResponse, resolveRefs } from './chatbot';
@@ -33,7 +33,7 @@ const replyContextSchema = zod.object({
   server_id: zod.string(),
   channel_id: zod.string(), // the channel being replied in
   conversation_id: zod.string(), // the current conversation, whose refs ([#3], [@2]) the model uses
-  shareable: zod.boolean(), // whether everyone in the conversation is fine with it reaching other servers
+  shareable: zod.boolean(), // whether what's saved reaches other servers: the server is attached
   reference_message_id: zod.string().optional(), // the message the user is replying to, which the model sees as [$0]
   // a DM with the bot's owner, who has full control: channel and server tools can reach any server the bot is in, private channels included
   dm: zod.boolean().optional(),
@@ -406,7 +406,7 @@ const createMemory = tool({
       };
     }
 
-    // shared with other servers only if everyone in the conversation opted in. otherwise, it stays in this server
+    // shared with every attached server, unless this one is detached
     const sourceID = context.shareable ? MAIN_SOURCE : context.server_id;
     try {
       upsertMemory({ source_id: sourceID, name: input.name, content: input.content });
@@ -479,11 +479,11 @@ const editMemory = tool({
         message: 'There is no memory with this name!',
       };
     }
-    // the new content could come from someone who didn't opt in, so it can't go into a shared memory
+    // a detached server keeps to itself, so it can't change what every attached server sees
     if (memory.source_id === MAIN_SOURCE && !context.shareable) {
       return {
         result: 'failure',
-        message: 'This memory is shared with other servers, and not everyone in this conversation has opted in to sharing, so it can\'t be edited here.',
+        message: 'This memory is shared with other servers, and this server is detached, so it can\'t be edited here.',
       };
     }
 
@@ -2012,6 +2012,7 @@ function saveSentMessage(context: ReplyContext, sent: Message<boolean>, content 
     role: 'assistant',
     author_id: sent.author.id,
     author_name: sent.author.displayName,
+    user_id: upsertDiscordUser(sent.author),
     timestamp: sent.createdTimestamp,
     message_content: content,
     token_count: estimateTokens(content),

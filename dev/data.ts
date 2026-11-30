@@ -1,10 +1,11 @@
 import path from 'node:path';
 import { Snowflake } from 'discord.js';
 import Database from 'better-sqlite3';
+import * as sqliteVec from 'sqlite-vec';
 import cron from 'node-cron';
 import { readFileSync } from 'fs';
 
-import { AutomaticResponseTable, ReminderTable, HeartbeatTable, McpServerTable, CounterTable, ChatbotSubscriberTable, ChatbotTable, ChatbotPromptTable, HeartBoardEmojiTable, HeartBoardMessageTable, HeartBoardTable, SavedAnonymizedChat, ServerTable, VoicePingInputTable, VoicePingTable, MemoryTable, ConversationTable, ConversationMessageTable, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable } from './types/schema';
+import { AutomaticResponseTable, ReminderTable, HeartbeatTable, McpServerTable, CounterTable, ChatbotSubscriberTable, ChatbotTable, ChatbotPromptTable, HeartBoardEmojiTable, HeartBoardMessageTable, HeartBoardTable, SavedAnonymizedChat, ServerTable, VoicePingInputTable, VoicePingTable, MemoryTable, ConversationTable, ConversationMessageTable, SimilarMessage, UserTable, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable } from './types/schema';
 import { ConfigData, ServerConfig, ServerData } from './types/bot';
 import { getBaseSystemPrompt } from './chatbot/prompts';
 import { fromBlob, SOURCE_SEPARATOR, toBlob } from './chatbot/conversation';
@@ -18,6 +19,7 @@ const configPath = path.join(__dirname, '../data/config.json');
 const dbPath = path.join(__dirname, '../data/foobar.db');
 const db = new Database(dbPath);
 db.pragma('foreign_keys = ON');
+sqliteVec.load(db); // vec_distance_cosine, for finding past messages by similarity without loading them all
 
 db.exec(schema);
 
@@ -141,25 +143,11 @@ const reorderPrompts = db.transaction((server_id: Snowflake, prompt_names: strin
 function isChatbotSubscriber(server_id: Snowflake, user_id: Snowflake): boolean {
   return db.prepare('SELECT 1 FROM ChatbotSubscriber WHERE server_id = ? AND user_id = ?').get(server_id, user_id) !== undefined;
 }
-function addChatbotSubscriber(server_id: Snowflake, user_id: Snowflake, cross_server = false): void {
-  db.prepare('INSERT INTO ChatbotSubscriber (server_id, user_id, cross_server) VALUES (?, ?, ?)').run(server_id, user_id, cross_server ? 1 : 0);
+function addChatbotSubscriber(server_id: Snowflake, user_id: Snowflake): void {
+  db.prepare('INSERT INTO ChatbotSubscriber (server_id, user_id) VALUES (?, ?)').run(server_id, user_id);
 }
 function getChatbotSubscriber(server_id: Snowflake, user_id: Snowflake): ChatbotSubscriberTable | undefined {
-  const subscriber = db.prepare('SELECT * FROM ChatbotSubscriber WHERE server_id = ? AND user_id = ?').get(server_id, user_id) as ChatbotSubscriberTable | undefined;
-  if (!subscriber) return undefined;
-
-  return { ...subscriber, cross_server: Boolean(subscriber.cross_server) };
-}
-function setChatbotSubscriberCrossServer(server_id: Snowflake, user_id: Snowflake, cross_server: boolean): void {
-  db.prepare('UPDATE ChatbotSubscriber SET cross_server = ? WHERE server_id = ? AND user_id = ?').run(cross_server ? 1 : 0, server_id, user_id);
-}
-// which of the given users have opted in to sharing their messages from this server with other servers
-function getCrossServerSubscribers(server_id: Snowflake, user_ids: string[]): Set<string> {
-  if (user_ids.length === 0) return new Set();
-
-  const rows = db.prepare(`SELECT user_id FROM ChatbotSubscriber WHERE server_id = ? AND cross_server = 1 AND user_id IN (${user_ids.map(() => '?').join(', ')})`)
-    .all(server_id, ...user_ids) as { user_id: string }[];
-  return new Set(rows.map((row) => row.user_id));
+  return db.prepare('SELECT * FROM ChatbotSubscriber WHERE server_id = ? AND user_id = ?').get(server_id, user_id) as ChatbotSubscriberTable | undefined;
 }
 // which of the given users have subscribed to the chatbot in this server
 function getSubscribersAmong(server_id: Snowflake, user_ids: string[]): Set<string> {
@@ -232,6 +220,9 @@ function upsertConversation(conversation: ConversationTable): void {
 function setSummaryAttempts(conversation_id: string, attempts: number): void {
   db.prepare('UPDATE Conversation SET summary_attempts = ? WHERE conversation_id = ?').run(attempts, conversation_id);
 }
+function setSummarizedAt(conversation_id: string, summarized_at: number): void {
+  db.prepare('UPDATE Conversation SET summarized_at = ? WHERE conversation_id = ?').run(summarized_at, conversation_id);
+}
 function deleteConversation(conversation_id: string): void {
   db.prepare('DELETE FROM Conversation WHERE conversation_id = ?').run(conversation_id);
 }
@@ -240,16 +231,48 @@ function deleteAllConversations(): void {
   db.prepare('DELETE FROM Conversation').run();
 }
 
+// ==================== User ====================
+/**
+ * The local user_id of a discord account, made the first time it's seen. Its names are kept up to date each time
+ */
+function upsertDiscordUser(user: { id: Snowflake, username?: string, displayName?: string }): number {
+  const row = db.prepare(`
+    INSERT INTO User (discord_id, discord_name, discord_display) VALUES (?, ?, ?)
+    ON CONFLICT(discord_id) DO UPDATE SET
+      discord_name = COALESCE(excluded.discord_name, discord_name),
+      discord_display = COALESCE(excluded.discord_display, discord_display)
+    RETURNING user_id
+  `).get(user.id, user.username ?? null, user.displayName ?? null) as { user_id: number };
+  return row.user_id;
+}
+function getUser(user_id: number): UserTable | undefined {
+  return db.prepare('SELECT * FROM User WHERE user_id = ?').get(user_id) as UserTable | undefined;
+}
+function getUserByDiscordID(discord_id: Snowflake): UserTable | undefined {
+  return db.prepare('SELECT * FROM User WHERE discord_id = ?').get(discord_id) as UserTable | undefined;
+}
+
 // ==================== ConversationMessage ====================
+// every column but the embedding, which is only needed for searching, and is large
+const MESSAGE_COLUMNS = 'conversation_id, message_id, reference_id, token_count, author_name, author_id, user_id, role, message_content, timestamp';
+// sqlite gives NULL for missing optional values, which the rest of the code expects as undefined
+function toConversationMessage(row: any): ConversationMessageTable {
+  return { ...row, reference_id: row.reference_id ?? undefined, user_id: row.user_id ?? undefined };
+}
 function getConversationMessages(conversation_id: string): ConversationMessageTable[] {
   // NOTE: Ordered by timestamp for prompt feeding
-  return db.prepare('SELECT * FROM ConversationMessage WHERE conversation_id = ? ORDER BY timestamp ASC')
-    .all(conversation_id) as ConversationMessageTable[];
+  return db.prepare(`SELECT ${MESSAGE_COLUMNS} FROM ConversationMessage WHERE conversation_id = ? ORDER BY timestamp ASC`)
+    .all(conversation_id).map(toConversationMessage);
 }
+// a snowflake, rather than a placeholder author like 'heartbeat'
+const DISCORD_ID_PATTERN = /^\d{17,20}$/;
 function insertConversationMessage(message: ConversationMessageTable): void {
+  // a discord author without a user_id given gets one, with the name it was saved under
+  const userID = message.user_id
+    ?? (DISCORD_ID_PATTERN.test(message.author_id) ? upsertDiscordUser({ id: message.author_id, displayName: message.author_name }) : undefined);
   db.prepare(`INSERT OR IGNORE INTO ConversationMessage
-    (conversation_id, message_id, reference_id, token_count, author_name, author_id, role, message_content, timestamp)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    (conversation_id, message_id, reference_id, token_count, author_name, author_id, user_id, role, message_content, timestamp)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .run(
       message.conversation_id,
       message.message_id,
@@ -257,10 +280,57 @@ function insertConversationMessage(message: ConversationMessageTable): void {
       message.token_count ?? null,
       message.author_name,
       message.author_id,
+      userID ?? null,
       message.role,
       message.message_content,
       message.timestamp,
     );
+}
+// in one transaction, since a conversation's messages are embedded all at once
+const setConversationMessageEmbeddings = db.transaction((embeddings: { conversation_id: string, message_id: string, embedding: number[] }[]) => {
+  const update = db.prepare('UPDATE ConversationMessage SET embedding = ? WHERE conversation_id = ? AND message_id = ?');
+  embeddings.forEach((row) => update.run(toBlob(row.embedding), row.conversation_id, row.message_id));
+});
+/**
+ * Past messages most similar to an embedding, from conversations whose source is one of source_ids, newest similarity first.
+ * Only ones at least min similar are counted, and of those, only the top fraction (at least 1) is returned.
+ * The similarity is computed by sqlite-vec, so no embedding leaves the database.
+ *
+ * Leaves out the given conversation's messages, and any message also in it (a new conversation's first messages can come from the last one).
+ * A message saved in more than one past conversation is returned once, from where it's most similar
+ */
+function getSimilarConversationMessages(embedding: number[], source_ids: string[], conversation_id: string, min: number, top: number): SimilarMessage[] {
+  if (source_ids.length === 0 || embedding.length === 0) return [];
+
+  const columns = MESSAGE_COLUMNS.split(', ').map((column) => `m.${column}`).join(', ');
+  return db.prepare(`
+    WITH scored AS (
+      SELECT ${columns}, c.source_id AS server_id, c.channel_id, 1 - vec_distance_cosine(m.embedding, ?) AS similarity
+      FROM ConversationMessage m
+      JOIN Conversation c ON c.conversation_id = m.conversation_id
+      WHERE m.embedding IS NOT NULL
+        AND m.conversation_id != ?
+        AND m.message_id NOT IN (SELECT message_id FROM ConversationMessage WHERE conversation_id = ?)
+        AND c.source_id IN (${source_ids.map(() => '?').join(', ')})
+    ),
+    passing AS (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY message_id ORDER BY similarity DESC) AS copy
+      FROM scored
+      WHERE similarity >= ?
+    ),
+    ranked AS (
+      SELECT *, ROW_NUMBER() OVER (ORDER BY similarity DESC) AS position, COUNT(*) OVER () AS total
+      FROM passing
+      WHERE copy = 1
+    )
+    -- position <= ceil(total * top), with at least 1. written without ceil(), since sqlite's math functions are optional
+    SELECT * FROM ranked
+    WHERE position - 1 < MAX(1, total * ?)
+    ORDER BY similarity DESC
+  `).all(toBlob(embedding), conversation_id, conversation_id, ...source_ids, min, top).map((row: any) => {
+    const { copy, position, total, ...message } = row;
+    return { ...toConversationMessage(message), server_id: row.server_id ?? undefined, channel_id: row.channel_id ?? undefined, similarity: row.similarity };
+  });
 }
 // ==================== ConversationFile ====================
 // its message has to be saved first. they're deleted along with it
@@ -982,6 +1052,61 @@ const updateDatabase = db.transaction(() => {
     }
     db.pragma('user_version = 19');
   }
+  if (currentVersion < 20) {
+    // users get a local id of their own, with their discord account (and later bluesky) as columns. the old id was the discord id
+    if (hasColumn('User', 'user_name')) {
+      db.exec(`
+        CREATE TABLE User_new(
+          user_id INTEGER PRIMARY KEY,
+          discord_id VARCHAR(20) UNIQUE,
+          discord_name VARCHAR(40),
+          discord_display VARCHAR(40),
+          bluesky_did VARCHAR(100) UNIQUE,
+          bluesky_handle VARCHAR(253),
+          bluesky_display VARCHAR(64)
+        );
+        INSERT INTO User_new (discord_id, discord_name, discord_display) SELECT user_id, user_name, user_display FROM User;
+
+        CREATE TABLE Message_new(
+          server_id VARCHAR(20) NOT NULL REFERENCES Server(server_id) ON DELETE CASCADE,
+          channel_id VARCHAR(20) NOT NULL REFERENCES Channel(channel_id) ON DELETE CASCADE,
+          message_id VARCHAR(20) PRIMARY KEY,
+          author_id INTEGER NOT NULL REFERENCES User_new(user_id)
+        );
+        INSERT INTO Message_new (server_id, channel_id, message_id, author_id)
+          SELECT m.server_id, m.channel_id, m.message_id, u.user_id FROM Message m JOIN User_new u ON u.discord_id = m.author_id;
+
+        DROP TABLE Message;
+        DROP TABLE User;
+        ALTER TABLE User_new RENAME TO User;
+        ALTER TABLE Message_new RENAME TO Message;
+      `);
+    }
+
+    // messages are kept after their conversation is summarized, and found again by similarity
+    if (!hasColumn('ConversationMessage', 'user_id')) db.prepare('ALTER TABLE ConversationMessage ADD COLUMN user_id INTEGER REFERENCES User(user_id) ON DELETE SET NULL').run();
+    if (!hasColumn('ConversationMessage', 'embedding')) db.prepare('ALTER TABLE ConversationMessage ADD COLUMN embedding BLOB').run();
+    if (!hasColumn('Conversation', 'summarized_at')) {
+      db.prepare('ALTER TABLE Conversation ADD COLUMN summarized_at INTEGER').run();
+      // every summary until now cleared its messages, so a conversation with a summary is done. marked, so startup doesn't summarize it again
+      db.prepare(`
+        UPDATE Conversation SET summarized_at = (SELECT MAX(s.timestamp) FROM ConversationSummary s WHERE s.conversation_id = Conversation.conversation_id)
+        WHERE EXISTS (SELECT 1 FROM ConversationSummary s WHERE s.conversation_id = Conversation.conversation_id)
+          AND NOT EXISTS (SELECT 1 FROM ConversationMessage m WHERE m.conversation_id = Conversation.conversation_id)
+      `).run();
+    }
+    // the authors of messages already saved get their users
+    (db.prepare('SELECT DISTINCT author_id, author_name FROM ConversationMessage WHERE user_id IS NULL').all() as { author_id: string, author_name: string }[])
+      .filter((row) => DISCORD_ID_PATTERN.test(row.author_id))
+      .forEach((row) => {
+        const userID = upsertDiscordUser({ id: row.author_id, displayName: row.author_name });
+        db.prepare('UPDATE ConversationMessage SET user_id = ? WHERE author_id = ? AND user_id IS NULL').run(userID, row.author_id);
+      });
+
+    // sharing across servers is no longer opt-in: every attached server shares everything
+    if (hasColumn('ChatbotSubscriber', 'cross_server')) db.prepare('ALTER TABLE ChatbotSubscriber DROP COLUMN cross_server').run();
+    db.pragma('user_version = 20');
+  }
 });
 
 export {
@@ -994,15 +1119,16 @@ export {
   getChatbot, getAttachedServers, upsertChatbot, deleteChatbot,
   ToolDefault, getEnabledTools, setToolsEnabled, resetToolEnabled,
   getPrompts, getPrompt, upsertPrompt, deletePrompt, reorderPrompts,
-  isChatbotSubscriber, addChatbotSubscriber, getChatbotSubscriber, setChatbotSubscriberCrossServer, getCrossServerSubscribers, getSubscribersAmong, removeChatbotSubscriber,
+  isChatbotSubscriber, addChatbotSubscriber, getChatbotSubscriber, getSubscribersAmong, removeChatbotSubscriber,
+  upsertDiscordUser, getUser, getUserByDiscordID,
   getHeartBoard, getHeartBoardsByServer, getHeartBoardsByEmoji, insertHeartBoard, updateHeartBoard, deleteHeartBoard,
   getHeartBoardEmojis, insertHeartBoardEmoji, deleteHeartBoardEmoji, deleteAllHeartBoardEmojis,
   getHeartBoardMessage, getHeartBoardMessagesByServer, getEmbedMessagesByBoard, insertHeartBoardMessage, updateHeartBoardMessage, deleteHeartBoardMessage, isEmbedMessage,
   getVoicePing, getVoicePingsByServer, insertVoicePing, updateVoicePing, deleteVoicePing,
   getVoicePingInputs, insertVoicePingInput, deleteAllVoicePingInputs, deleteVoicePingInput,
   saveAnonymizedMessage,
-  getConversation, getAllConversations, getConversationsBySource, getConversationByChannel, getExpiredConversations, upsertConversation, setSummaryAttempts, deleteConversation, deleteAllConversations,
-  getConversationMessages, insertConversationMessage, isConversationMessage, updateConversationMessageContent, deleteConversationMessageByID, deleteConversationMessage, clearConversationMessages, getConversationTokenCount,
+  getConversation, getAllConversations, getConversationsBySource, getConversationByChannel, getExpiredConversations, upsertConversation, setSummaryAttempts, setSummarizedAt, deleteConversation, deleteAllConversations,
+  getConversationMessages, insertConversationMessage, setConversationMessageEmbeddings, getSimilarConversationMessages, isConversationMessage, updateConversationMessageContent, deleteConversationMessageByID, deleteConversationMessage, clearConversationMessages, getConversationTokenCount,
   insertConversationFile, getConversationFiles,
   getMemory, getMemoriesBySource, upsertMemory, deleteMemory,
   getConversationSummary, getConversationSummaries, getConversationSummariesBySource, getLatestConversationSummaries, upsertConversationSummary, deleteConversationSummary,

@@ -3,13 +3,13 @@ import cron from 'node-cron';
 import { z as zod } from 'zod';
 import { OpenResponsesResult, ResponsesRequest } from '@openrouter/sdk/models';
 
-import { ToolDefault, getChatbot, getEnabledTools, getConversationByChannel, getConversationFiles, getConversationMessages, getConversationTokenCount, getIndexChannel, getIndexMessage, getIndexRole, getIndexUser, getNextChannelRef, getNextMessageRef, getNextRoleRef, getNextUserRef, getSubscribersAmong, insertConversationMessage, insertConversationFile, insertConversationToolResult, updateConversationMessageContent, insertIndexChannel, insertIndexMessage, insertIndexRole, insertIndexUser, resolveChannelRef, resolveRoleRef, resolveUserRef, upsertConversation } from '../data';
+import { ToolDefault, getChatbot, getEnabledTools, getConversationByChannel, getConversationFiles, getConversationMessages, getConversationTokenCount, getIndexChannel, getIndexMessage, getIndexRole, getIndexUser, getNextChannelRef, getNextMessageRef, getNextRoleRef, getNextUserRef, getSubscribersAmong, insertConversationMessage, insertConversationFile, insertConversationToolResult, updateConversationMessageContent, insertIndexChannel, insertIndexMessage, insertIndexRole, insertIndexUser, resolveChannelRef, resolveRoleRef, resolveUserRef, upsertConversation, upsertDiscordUser } from '../data';
 import { ChatbotTable, ConversationMessageTable, ConversationTable, ConversationToolResultTable, HeartbeatTable } from '../types/schema';
 import { estimateTokens, millisToCronSchedule, safeFetch, splitPoint, trackFence } from '../utils';
 import { discordClient, openRouter } from '..';
-import { PromptToolResult, compactToolResults, endConversation, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
+import { PromptToolResult, compactToolResults, endConversation, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
 import localTools, { LocalTool } from './tools';
-import { getVisibleMemories, isAttached, isShareable } from './context';
+import { getVisibleMemories, isAttached } from './context';
 import { AUTO_EFFORT, judgeEffort } from './effort';
 import { DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_TEMPERATURE, getSupportedEfforts, reasoningFor, supportsFiles, supportsImages, supportsTemperature, supportsTools, temperatureFor } from './models';
 import { isSandboxEnabled, readNotes } from './sandbox';
@@ -121,13 +121,22 @@ function parseToolInput(args: string): any {
   }
 }
 
+const EMBEDDING_MODEL = 'openai/text-embedding-3-small';
+
 async function getEmbedding(text: string): Promise<number[]> {
+  return (await getEmbeddings([text]))[0];
+}
+// several texts in one call, in the same order
+async function getEmbeddings(texts: string[]): Promise<number[][]> {
+  if (texts.length === 0) return [];
   const embedding = await openRouter.embeddings.generate({
-    requestBody: { model: 'openai/text-embedding-3-small', input: text, encodingFormat: 'float' },
+    requestBody: { model: EMBEDDING_MODEL, input: texts, encodingFormat: 'float' },
   });
   if (typeof embedding === 'string') throw new Error('Expected an embedding, not a string');
+  if (embedding.data.length !== texts.length) throw new Error(`Expected ${texts.length} embeddings, got ${embedding.data.length}`);
 
-  return embedding.data[0].embedding as number[];
+  // sorted by index, in case the provider doesn't keep their order
+  return [...embedding.data].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)).map((data) => data.embedding as number[]);
 }
 
 // a message's reactions, e.g. "😭 3 (you) · :pepeLaugh: 2". empty if it has none
@@ -901,11 +910,12 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
       return {
         conversation_id: conversation.conversation_id,
         message_id: ctx.id,
-        // context includes the bot's own earlier replies. as 'user', they'd count as someone who hasn't opted in to sharing
+        // the bot's own earlier replies are its turns, not a user's
         role: ctx.author.id === discordClient.user?.id ? 'assistant' : 'user',
 
         author_id: ctx.author.id,
         author_name: ctx.author.displayName,
+        user_id: upsertDiscordUser(ctx.author),
         timestamp: ctx.createdTimestamp,
 
         reference_id: ctx.reference?.messageId ?? undefined,
@@ -921,6 +931,7 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     role: 'user',
     author_name: userMessage.author.displayName,
     author_id: userMessage.author.id,
+    user_id: upsertDiscordUser(userMessage.author),
     message_id: userMessage.id,
     reference_id: messageReference?.id ?? undefined,
     timestamp: userMessage.createdTimestamp,
@@ -946,13 +957,22 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   };
   if (heartbeatMessage) insertConversationMessage(heartbeatMessage);
 
-  // summaries are found by similarity to what's being answered: the user's message, or the heartbeat's prompt
+  // summaries and past messages are found by similarity to what's being answered: the user's message, or the heartbeat's prompt
   const promptMessage = (userConvoMessage ?? heartbeatMessage)!;
-  // summaries are a nice-to-have, so a failed embedding call shouldn't stop the reply
-  const relevantSummaries = await getRelevantSummaries(conversation, promptMessage).catch((error) => {
+  // they're a nice-to-have, so a failed embedding call shouldn't stop the reply. the latest summaries are still given without it
+  const promptEmbedding = await getEmbedding(promptMessage.message_content).catch((error) => {
     console.error(error);
-    return [];
+    return undefined;
   });
+  const relevantSummaries = getRelevantSummaries(conversation, promptEmbedding);
+  const relevantMessages = (() => {
+    try {
+      return getRelevantMessages(conversation, promptEmbedding);
+    } catch (error) {
+      console.error(error);
+      return [];
+    }
+  })();
 
   // add the referenced message to beginning of context if it isn't already included
   let referenceMessage: ConversationMessageTable | undefined;
@@ -965,6 +985,7 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
         timestamp: messageReference.createdTimestamp,
         author_id: messageReference.author.id,
         author_name: messageReference.author.displayName,
+        user_id: upsertDiscordUser(messageReference.author),
         message_content: writingMessages.has(messageReference.id) ? WRITING_PLACEHOLDER : await describe(messageReference), // saved with the rest, so it's captioned too
         message_id: messageReference.id,
       };
@@ -980,7 +1001,11 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   const agentInput = await formatInput(guild, channel, conversation, referenceMessage, toolContext, conversationContext, vision, filesOf);
   const indexMsg = agentInput.shift()!;
   // dated, so the model can tell how long ago it was
-  const summaryStr = relevantSummaries.map((summary) => `<summary date="${new Date(summary.timestamp).toLocaleDateString('en-US', { dateStyle: 'medium' })}">${summary.summary}</summary>`).join('\n');
+  const formatDate = (timestamp: number) => new Date(timestamp).toLocaleDateString('en-US', { dateStyle: 'medium' });
+  const summaryStr = relevantSummaries.map((summary) => `<summary date="${formatDate(summary.timestamp)}">${summary.summary}</summary>`).join('\n');
+  // the date only, not the time. where it was said, so the bot can tell a message from another server or channel
+  const relevantMessageStr = relevantMessages.map((msg) => `<msg date="${formatDate(msg.timestamp)}"${msg.role === 'assistant' ? ' you="true"' : ''} user_id="${msg.author_id}" nick="${msg.author_name}"`
+    + `${msg.server_id && msg.server_id !== serverID ? ` server_id="${msg.server_id}"` : ''}${msg.channel_id ? ` channel_id="${msg.channel_id}"` : ''}>${msg.message_content}</msg>`).join('\n');
   const memories = getVisibleMemories(serverID);
   const workspaceNotes = useSandbox ? await readNotes() : '';
   // given to every tool by the bot, never by the model
@@ -988,10 +1013,8 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     server_id: serverID,
     channel_id: channel.id, // where heartbeats the bot schedules will post, and the default channel for channel tools
     conversation_id: conversation.conversation_id, // for resolving refs like [#3], and saving what send_message sends
-    // memory tools only save to the shared context when everyone in this conversation has opted in.
-    // a heartbeat has no one to ask, and its prompt may have come from someone who didn't, so it never shares.
-    // a DM is only its owner, so it shares unless it's been made private
-    shareable: !heartbeat && (isDM ? isAttached(serverID) : isShareable(serverID, conversationContext.filter((msg) => msg.role === 'user').map((msg) => msg.author_id))),
+    // memory tools save to the shared context unless the server is detached. a DM shares unless it's been made private
+    shareable: isAttached(serverID),
     reference_message_id: messageReference?.id, // the message the user is replying to, shown to the model as [$0]
     dm: isDM || undefined, // full control: channel and server tools can reach any server the bot is in
     vision, // view_image shows the image itself, or a caption of it for a model without vision
@@ -1006,6 +1029,10 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     <relevant_summaries>
       ${summaryStr}
     </relevant_summaries>
+    ${relevantMessageStr ? `<relevant_messages>
+      Past messages from earlier conversations that may relate to this one, for reference. They're not part of this conversation.
+      ${relevantMessageStr}
+    </relevant_messages>` : ''}
     <memory_list>
       ${memories.map((memory) => memory.name).join('\n')}
     </memory_list>
@@ -1347,4 +1374,4 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   return { conversation_id: conversation.conversation_id, chunks };
 }
 
-export { ReplyControl, TOOL_GROUPS, toolDefaults,THINKING_STATUS, TYPING_STATUS, STOPPED_STATUS, setWriting, getEmbedding, formatReactions, formatResponse, resolveRefs, chatbotMentions, generateReply, isAllowedServer, markMessageDeleted };
+export { ReplyControl, TOOL_GROUPS, toolDefaults,THINKING_STATUS, TYPING_STATUS, STOPPED_STATUS, setWriting, getEmbedding, getEmbeddings, formatReactions, formatResponse, resolveRefs, chatbotMentions, generateReply, isAllowedServer, markMessageDeleted };

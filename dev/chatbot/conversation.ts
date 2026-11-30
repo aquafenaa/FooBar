@@ -2,18 +2,21 @@ import cron from 'node-cron';
 
 import { openRouter } from '..';
 import { reasoningFor, responseText } from './models';
-import { clearConversationMessages, clearConversationToolResults, setSummaryAttempts, setToolResultDigests, getAttachedServers, getConversation, getConversationMessages, getConversationToolResults, getConversationSummariesBySource, getConversationSummary, getCrossServerSubscribers, getLatestConversationSummaries, upsertConversation, upsertConversationSummary } from '../data';
-import { getEmbedding } from './chatbot';
-import { ConversationMessageTable, ConversationSummaryTable, ConversationTable, ConversationToolResultTable, ToolResultDiscard } from '../types/schema';
+import { clearConversationToolResults, setSummaryAttempts, setSummarizedAt, setToolResultDigests, getAttachedServers, getConversation, getConversationMessages, getConversationToolResults, getConversationSummariesBySource, getConversationSummary, getSimilarConversationMessages, setConversationMessageEmbeddings, upsertConversation, upsertConversationSummary } from '../data';
+import { getEmbedding, getEmbeddings } from './chatbot';
+import { ConversationMessageTable, ConversationSummaryTable, ConversationTable, ConversationToolResultTable, SimilarMessage, ToolResultDiscard } from '../types/schema';
 import { dotProduct, estimateTokens, millisToCronSchedule } from '../utils';
 import { MAIN_SOURCE, isAttached } from './context';
 
 const SUMMARY_MODEL = 'deepseek/deepseek-v4.1-flash'; // also writes tool result digests
-const MAX_SUMMARY_ATTEMPTS = 3; // per conversation, counting across restarts. past this, its messages are kept but it's never tried again
+const MAX_SUMMARY_ATTEMPTS = 3; // per conversation, counting across restarts. past this, it's never tried again
 const SUMMARY_EFFORTS = ['medium', 'low', 'minimal']; // each retry reasons less, in case the last one spent its output on reasoning and wrote nothing
 const SUMMARY_RETRY_DELAY = 10_000; // 10 seconds, in case the last one failed from a blip on the provider's side
 const MAX_SUMMARY_LENGTH = 4000;
 const EXPIRY_LEEWAY = 60_000; // 1 minute
+const MIN_EMBED_LENGTH = 20; // characters. shorter messages ("lol", "ok") are too vague to be worth finding by similarity
+const MAX_EMBED_LENGTH = 8000; // characters of a message embedded, well within the embedding model's limit
+const EMBEDDING_BATCH_SIZE = 100; // messages per call to the embedding model
 
 // prompt for summarizing an expired conversation
 const conversationSummaryPrompt = `You're foo, a chatbot. Below is a conversation you took part in, which has now ended. Write the notes you'd want if it's ever picked back up. These notes are all you'll remember of it.
@@ -60,7 +63,7 @@ function fromSummarySource(summarySource: string): { shared: boolean, source_id:
   return { shared, source_id: source.substring(0, separatorIndex), channel_id: source.substring(separatorIndex + 1) };
 }
 
-// a conversation can have both a local and a shared summary. keep one per conversation, preferring local, since it has every message
+// a conversation can have both a local and a shared summary (shared ones were made while sharing was opt-in). keep one per conversation, preferring local, since it has every message
 function preferLocal(summaries: ConversationSummaryTable[]): ConversationSummaryTable[] {
   const byConversation = new Map<string, ConversationSummaryTable>();
   summaries.forEach((summary) => {
@@ -74,15 +77,22 @@ function preferLocal(summaries: ConversationSummaryTable[]): ConversationSummary
 }
 
 /**
- * Every summary a server's chatbot can be shown: the server's own, local and shared, and in attached servers, every attached server's shared ones.
+ * The sources whose summaries and messages a server's chatbot can be shown: every attached server's (DMs included) if it's attached,
+ * or only its own if it's detached, so a detached server's chatbot is contained both ways
+ */
+function getVisibleSources(sourceID: string): string[] {
+  return isAttached(sourceID) ? getAttachedServers() : [sourceID];
+}
+
+/**
+ * Every summary a server's chatbot can be shown: every one from its visible sources, local and shared.
  * One copy per conversation, the local one when there are both. Used for the summaries it's given, and the ones it can search for
  */
 function getVisibleSummaries(sourceID: string): ConversationSummaryTable[] {
-  const sharedSources = isAttached(sourceID) ? getAttachedServers() : [sourceID];
-  return preferLocal([
-    ...getConversationSummariesBySource(sourceID),
-    ...sharedSources.flatMap((serverID) => getConversationSummariesBySource(`${MAIN_SOURCE}${SOURCE_SEPARATOR}${serverID}`)),
-  ]);
+  return preferLocal(getVisibleSources(sourceID).flatMap((serverID) => [
+    ...getConversationSummariesBySource(serverID),
+    ...getConversationSummariesBySource(`${MAIN_SOURCE}${SOURCE_SEPARATOR}${serverID}`),
+  ]));
 }
 
 // what a discarded dirty result is shown with, since what it did still happened even though its reply isn't the one on screen
@@ -249,13 +259,33 @@ async function generateSummary(messages: ConversationMessageTable[], toolResults
   return text ? text.substring(0, MAX_SUMMARY_LENGTH) : undefined;
 }
 
+// messages worth finding again by similarity: said by someone (not a heartbeat's prompt), and long enough to mean something
+function isEmbeddable(message: ConversationMessageTable): boolean {
+  return message.author_id !== 'heartbeat' && message.message_content.trim().length >= MIN_EMBED_LENGTH;
+}
+
 /**
- * Summarizes an expired conversation, replacing its messages with the summary.
+ * Embeds a conversation's messages, so later conversations can find them by similarity. A batch that fails is logged and skipped,
+ * since its messages are still in the summary
+ */
+async function embedConversationMessages(messages: ConversationMessageTable[]): Promise<void> {
+  const embeddable = messages.filter(isEmbeddable);
+  for (let i = 0; i < embeddable.length; i += EMBEDDING_BATCH_SIZE) {
+    const batch = embeddable.slice(i, i + EMBEDDING_BATCH_SIZE);
+    try {
+      const embeddings = await getEmbeddings(batch.map((message) => message.message_content.substring(0, MAX_EMBED_LENGTH)));
+      setConversationMessageEmbeddings(batch.map((message, j) => ({ conversation_id: message.conversation_id, message_id: message.message_id, embedding: embeddings[j] })));
+    } catch (error: any) {
+      console.error(`Embedding messages failed: ${error?.message ?? error}`);
+    }
+  }
+}
+
+/**
+ * Summarizes an expired conversation, and embeds its messages. The messages are kept, to be found by similarity in later conversations,
+ * while the summary stands in for the tool results, which are cleared.
  * Called by the conversation's cron task once it expires.
- *
- * In an attached server, a shared (`main#`) summary is made from the messages of users who opted in, plus all of the bot's.
- * If anyone didn't opt in, a local summary of every message is made too, which is preferred over the shared one in this server.
- * Returns the local summary if one was made, otherwise the shared one, or undefined if there was nothing to summarize.
+ * Returns the summary, or undefined if there was nothing to summarize.
 */
 async function summarizeConversation(conversation_id: string): Promise<string | undefined> {
   const conversation = getConversation(conversation_id);
@@ -264,6 +294,8 @@ async function summarizeConversation(conversation_id: string): Promise<string | 
   // conversation was extended after this task was scheduled, so it isn't ours to summarize yet
   // leeway, since cron fires on the second while expires_at has millis, so the task can run slightly before expiry
   if (conversation.expires_at - Date.now() > EXPIRY_LEEWAY) return;
+  // already summarized since it was last active. its messages are kept, so they're no sign it still needs one
+  if (conversation.summarized_at && conversation.summarized_at >= conversation.expires_at) return;
   // gave up on it already, so startup doesn't pay for it again every restart
   const previousAttempts = conversation.summary_attempts ?? 0;
   if (previousAttempts >= MAX_SUMMARY_ATTEMPTS) return;
@@ -271,106 +303,123 @@ async function summarizeConversation(conversation_id: string): Promise<string | 
   const messages = getConversationMessages(conversation_id);
   if (messages.length === 0) return;
 
-  const localSource = toSummarySource(conversation)!;
-  const sharedSource = toSummarySource(conversation, true)!;
-  const previousLocal = getConversationSummary(conversation_id, localSource);
-  const previousShared = getConversationSummary(conversation_id, sharedSource);
-
-  const attached = isAttached(conversation.source_id);
-  const userIDs = [...new Set(messages.filter((msg) => msg.role === 'user').map((msg) => msg.author_id))];
-  const optedIn = attached ? getCrossServerSubscribers(conversation.source_id, userIDs) : new Set<string>();
-  const sharedMessages = messages.filter((msg) => msg.role !== 'user' || optedIn.has(msg.author_id));
-
-  const makeShared = attached && sharedMessages.some((msg) => msg.role === 'user');
-  // a local one is only needed if someone was left out of the shared one. but keep updating an existing local one, so it never goes stale
-  const makeLocal = !makeShared || sharedMessages.length < messages.length || !!previousLocal;
-
-  // tool results can hold things from people who didn't opt in (e.g. a search they asked for, or this server's memories),
-  // so the shared summary only gets them when everyone opted in
+  const summarySource = toSummarySource(conversation)!;
+  // a shared copy from before sharing stopped being opt-in counts as the previous summary too. new summaries are only ever local
+  const previous = getConversationSummary(conversation_id, summarySource) ?? getConversationSummary(conversation_id, toSummarySource(conversation, true)!);
   const toolResults = splitToolResults(getVisibleToolResults(conversation_id));
-  const sharedToolResults = sharedMessages.length === messages.length ? toolResults : [];
 
-  const targets: { source_id: string, messages: ConversationMessageTable[], toolResults: PromptToolResult[], previous?: string }[] = [];
-  if (makeLocal) targets.push({ source_id: localSource, messages, toolResults, previous: (previousLocal ?? previousShared)?.summary });
-  if (makeShared) targets.push({ source_id: sharedSource, messages: sharedMessages, toolResults: sharedToolResults, previous: previousShared?.summary });
-
-  // retried right away, rather than waiting for a restart. only the targets still missing a summary are retried
-  const summaries: (string | undefined)[] = targets.map(() => undefined);
-  for (let attempt = previousAttempts; attempt < MAX_SUMMARY_ATTEMPTS && summaries.some((summary) => !summary); attempt++) {
+  // retried right away, rather than waiting for a restart
+  let summary: string | undefined;
+  for (let attempt = previousAttempts; attempt < MAX_SUMMARY_ATTEMPTS && !summary; attempt++) {
     if (attempt > previousAttempts) await new Promise((resolve) => { setTimeout(resolve, SUMMARY_RETRY_DELAY); });
     setSummaryAttempts(conversation_id, attempt + 1); // counted before the call, so one cut short by a crash still counts
     const effort = SUMMARY_EFFORTS[Math.min(attempt, SUMMARY_EFFORTS.length - 1)];
-    await Promise.all(targets.map(async (target, i) => {
-      if (summaries[i]) return;
-      summaries[i] = await generateSummary(target.messages, target.toolResults, target.previous, effort).catch((error) => {
-        console.error(`Summary failed (${effort} reasoning): ${error?.message ?? error}`);
-        return undefined;
-      });
-    }));
+    summary = await generateSummary(messages, toolResults, previous?.summary, effort).catch((error) => {
+      console.error(`Summary failed (${effort} reasoning): ${error?.message ?? error}`);
+      return undefined;
+    });
   }
 
-  // keep the messages if we got nothing back, so nothing is lost. but it's not tried again, so it can't keep costing
-  if (summaries.some((summary) => !summary)) {
-    console.error(`Gave up summarizing conversation ${conversation_id} after ${MAX_SUMMARY_ATTEMPTS} attempts. Its messages are kept`);
+  // keep the tool results if we got nothing back, so nothing is lost. but it's not tried again, so it can't keep costing
+  if (!summary) {
+    console.error(`Gave up summarizing conversation ${conversation_id} after ${MAX_SUMMARY_ATTEMPTS} attempts. Its tool results are kept`);
     return;
   }
   setSummaryAttempts(conversation_id, 0); // so if it's ever picked back up, it gets every attempt again
 
-  await Promise.all(targets.map(async (target, i) => upsertConversationSummary({
+  upsertConversationSummary({
     conversation_id,
-    source_id: target.source_id,
-    summary: summaries[i]!,
+    source_id: summarySource,
+    summary,
     timestamp: Date.now(),
-    embedding: await getEmbedding(summaries[i]!),
-  })));
-  // the summaries now stand in for the messages and tool results
-  clearConversationMessages(conversation_id);
+    embedding: await getEmbedding(summary),
+  });
+  await embedConversationMessages(messages);
+  // at least its expiry, since the cron task can fire just before it
+  setSummarizedAt(conversation_id, Math.max(Date.now(), conversation.expires_at));
+  // the summary now stands in for the tool results
   clearConversationToolResults(conversation_id);
 
-  return summaries[0];
+  return summary;
 }
 
 /**
- * Returns the n most recent summaries from the same channel, plus up to k other summaries most similar to the prompt.
- * The channel's summaries are always included, and don't count towards k. Older summaries from the channel can still be picked by similarity.
+ * The summaries given with every reply: the n most recent visible ones from anywhere, up to maxLatestTokens,
+ * plus up to k others at least p similar to the prompt. The latest don't count towards k.
  *
- * Draws from the server's own summaries, plus every attached server's shared ones if this server is attached.
+ * Visible means every attached server's, or only this server's when it's detached. See getVisibleSources.
  * When a conversation has both a local and a shared summary, the local one is used.
  * Results are in chronological order, and never include the conversation's own summary.
+ * Without an embedding (e.g. the embedding call failed), only the latest are given
  */
-async function getRelevantSummaries(conversation: ConversationTable, promptMessage: ConversationMessageTable, k = 8, p = 0.3, n = 3) {
+function getRelevantSummaries(conversation: ConversationTable, promptEmbedding: number[] | undefined, k = 8, p = 0.3, n = 10, maxLatestTokens = 20_000): ConversationSummaryTable[] {
   if (!conversation.source_id) return []; // without a source, there's no way to know which summaries are safe to share
 
-  // always given, regardless of similarity, so the bot remembers what recently happened where it's talking
-  // n + 1 of each, in case this conversation's own summary is among them
-  const latestSummaries = preferLocal([
-    ...getLatestConversationSummaries(toSummarySource(conversation)!, n + 1),
-    ...getLatestConversationSummaries(toSummarySource(conversation, true)!, n + 1),
-  ])
-    .filter((summary) => summary.conversation_id !== conversation.conversation_id)
-    .sort((a, b) => a.timestamp - b.timestamp)
-    .slice(-n);
+  const visible = getVisibleSummaries(conversation.source_id).filter((summary) => summary.conversation_id !== conversation.conversation_id);
 
-  const conversationSummaries = getVisibleSummaries(conversation.source_id);
-  if (conversationSummaries.length === 0) return latestSummaries;
+  // always given, regardless of similarity, so the bot remembers what recently happened. newest first, until either limit is reached
+  const latestSummaries: ConversationSummaryTable[] = [];
+  let latestTokens = 0;
+  for (const summary of [...visible].sort((a, b) => b.timestamp - a.timestamp)) {
+    const tokens = estimateTokens(summary.summary);
+    if (latestSummaries.length >= n || latestTokens + tokens > maxLatestTokens) break;
+    latestSummaries.push(summary);
+    latestTokens += tokens;
+  }
+  if (!promptEmbedding) return latestSummaries.reverse();
 
-  const promptEmbedding = await getEmbedding(promptMessage.message_content);
-
-  const similarSummaries = conversationSummaries
-    .filter((summary) => summary.conversation_id !== conversation.conversation_id && !latestSummaries.some((latest) => latest.conversation_id === summary.conversation_id))
-    .map((summary) => ({
-      ...summary,
-      dot: dotProduct(promptEmbedding, summary.embedding ?? []),
-    }))
-    .filter((summary) => summary.dot >= p) // ensure summary has at least p similarity with prompt
+  const latestIDs = new Set(latestSummaries.map((summary) => summary.conversation_id));
+  const similarSummaries = visible
+    .filter((summary) => !latestIDs.has(summary.conversation_id))
+    .map((summary) => ({ summary, dot: dotProduct(promptEmbedding, summary.embedding ?? []) }))
+    .filter(({ dot }) => dot >= p) // ensure summary has at least p similarity with prompt
     .sort((a, b) => b.dot - a.dot) // sort by relatedness for slice
-    .slice(0, k) // get top k results. the channel's latest summaries don't count towards this
-    .map((summary) => {
-      const { dot, ...original } = summary;
-      return original; // drop dot from object
-    });
+    .slice(0, k) // get top k results. the latest summaries don't count towards this
+    .map(({ summary }) => summary);
 
   return [...latestSummaries, ...similarSummaries].sort((a, b) => a.timestamp - b.timestamp); // chronological order for use
+}
+
+/**
+ * Past messages to show as references, picked by similarity to the prompt:
+ * 1. sqlite finds every visible message at least `min` similar, outside this conversation, and keeps the `top` fraction of them
+ * 2. their similarities are softmaxed (at `temperature`) into the chance of each being picked
+ * 3. up to k are drawn by those chances, without replacement
+ * 4. they're added in the order drawn, skipping any that would take the total past maxTokens
+ *
+ * Drawing, rather than always taking the most similar, lets near-ties take turns instead of the same few always winning.
+ * Visible is the same as for summaries. Results are in chronological order
+ */
+function getRelevantMessages(conversation: ConversationTable, promptEmbedding: number[] | undefined, k = 10, min = 0.4, top = 0.2, temperature = 0.1, maxTokens = 5_000): SimilarMessage[] {
+  if (!conversation.source_id || !promptEmbedding) return [];
+
+  const candidates = getSimilarConversationMessages(promptEmbedding, getVisibleSources(conversation.source_id), conversation.conversation_id, min, top);
+  if (candidates.length === 0) return [];
+
+  // softmax, shifted by the highest similarity so exp() can't overflow
+  const highest = Math.max(...candidates.map((candidate) => candidate.similarity));
+  const weights = candidates.map((candidate) => Math.exp((candidate.similarity - highest) / temperature));
+
+  const picked: SimilarMessage[] = [];
+  let tokens = 0;
+  const remaining = candidates.map((candidate, i) => ({ candidate, weight: weights[i] }));
+  for (let draw = 0; draw < k && remaining.length > 0; draw++) {
+    const total = remaining.reduce((sum, entry) => sum + entry.weight, 0);
+    let roll = Math.random() * total;
+    let index = remaining.findIndex((entry) => {
+      roll -= entry.weight;
+      return roll <= 0;
+    });
+    if (index === -1) index = remaining.length - 1; // floating point can leave a sliver past the last one
+
+    const [{ candidate }] = remaining.splice(index, 1);
+    const cost = candidate.token_count ?? estimateTokens(candidate.message_content);
+    if (tokens + cost > maxTokens) continue; // too big for what's left, but a smaller one drawn later may still fit
+    picked.push(candidate);
+    tokens += cost;
+  }
+
+  return picked.sort((a, b) => a.timestamp - b.timestamp);
 }
 
 /**
@@ -418,4 +467,4 @@ function fromBlob(blob: Buffer | undefined) {
   return Array.from(f32);
 }
 
-export { PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getVisibleSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob, fromBlob };
+export { PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getVisibleSources, getVisibleSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob, fromBlob };

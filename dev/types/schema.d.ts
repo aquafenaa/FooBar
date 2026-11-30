@@ -8,12 +8,24 @@ interface ChannelTable {
   server_id: Snowflake,
   channel_id: Snowflake;
 }
+// one person, across platforms. user_id is our own
+interface UserTable {
+  user_id: number,
+
+  discord_id?: Snowflake,
+  discord_name?: string, // username
+  discord_display?: string, // display name
+
+  bluesky_did?: string,
+  bluesky_handle?: string,
+  bluesky_display?: string;
+}
 interface MessageTable {
   server_id: Snowflake,
   channel_id: Snowflake,
   message_id: Snowflake,
 
-  author_id: Snowflake;
+  author_id: number; // UserTable.user_id
 }
 
 interface HeartBoardTable {
@@ -100,6 +112,7 @@ interface ConversationTable {
   source_id?: string, // where the conversation came from: the server id on discord, or the post path on bluesky
   expires_at: number; // date in millis
   summary_attempts?: number, // summaries tried and failed. see summarizeConversation
+  summarized_at?: number, // when it was last summarized. see summarizeConversation
 }
 interface ConversationMessageTable {
   conversation_id: string,
@@ -110,10 +123,17 @@ interface ConversationMessageTable {
 
   author_name: string,
   author_id: string,
+  user_id?: number, // UserTable.user_id of the author. unset for heartbeats
   role: 'system' | 'user' | 'assistant',
 
   message_content: string,
   timestamp: number;
+}
+// a past message found by similarity, along with where it was said. see getRelevantMessages
+interface SimilarMessage extends ConversationMessageTable {
+  server_id?: string,
+  channel_id?: string,
+  similarity: number;
 }
 interface ConversationSummaryTable {
   conversation_id: string,
@@ -160,8 +180,7 @@ interface IndexRoleTable {
 
 interface ChatbotSubscriberTable {
   server_id: Snowflake,
-  user_id: Snowflake,
-  cross_server: boolean; // whether the user's messages from this server may be shared with other servers
+  user_id: Snowflake;
 }
 interface SavedAnonymizedChat {
   server_id: Snowflake,
@@ -223,7 +242,7 @@ interface McpServerTable {
 }
 
 export {
-  ServerTable, // ChannelTable, MessageTable, /* Core structures */
+  ServerTable, UserTable, // ChannelTable, MessageTable, /* Core structures */
   AutomaticResponseTable, ResponseMessageTable, ReminderTable, HeartbeatTable, McpServerTable, CounterTable, HeartBoardTable, HeartBoardEmojiTable, HeartBoardMessageTable, VoicePingTable, VoicePingInputTable, /* Features */
-  ChatbotTable, ChatbotToolTable, ChatbotPromptTable, SavedAnonymizedChat, ChatbotSubscriberTable, MemoryTable, ConversationTable, ConversationMessageTable, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable, /* AI-related structures */
+  ChatbotTable, ChatbotToolTable, ChatbotPromptTable, SavedAnonymizedChat, ChatbotSubscriberTable, MemoryTable, ConversationTable, ConversationMessageTable, SimilarMessage, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable, /* AI-related structures */
 };
