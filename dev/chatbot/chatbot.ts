@@ -603,7 +603,7 @@ const TOOL_GROUPS: { list: 'discord' | 'other', key: string, label: string, desc
   { list: 'other', key: 'web_search', label: 'Web search', description: 'Search the web', tools: ['web_search'] },
   { list: 'other', key: 'fetch_url', label: 'Fetch URLs', description: 'Read web pages and call APIs', tools: ['fetch_url'] },
   { list: 'other', key: 'workspace', label: 'Workspace', description: 'Run commands and write files in its sandbox', tools: ['shell', 'run_command', 'write_file', 'edit_file'] },
-  { list: 'other', key: 'images', label: 'Images & files', description: 'Look at images and read files from URLs', tools: ['view_image', 'view_file'] },
+  { list: 'other', key: 'images', label: 'Images & files', description: 'Look at images, and read files from URLs or its workspace', tools: ['view_image', 'read_file'] },
   { list: 'other', key: 'x_search', label: 'X search', description: 'Search posts on X (costs about 5 cents a search)', tools: ['x_search'] },
   { list: 'other', key: 'bluesky', label: 'Bluesky', description: 'Read Bluesky, and post or DM where it\'s logged in', tools: ['bluesky', 'bluesky_act', 'bluesky_dms'] },
   { list: 'other', key: 'metacog', label: 'Metacog', description: 'Shift its own mindset, or structure its reasoning', tools: ['metacog'] },
@@ -652,7 +652,7 @@ function getLocalTools(): Record<string, LocalTool> {
 
     fetch_url: localTools.fetchURL,
     view_image: localTools.viewImage, // captions instead when the model has no vision, by replyContext.vision
-    view_file: localTools.viewFile,
+    read_file: localTools.readFile,
     list_counters: localTools.listCounters,
     counter: localTools.counter,
     metacog: localTools.metacog,
@@ -700,7 +700,7 @@ function isDirtyCall(name: string, input: any): boolean {
     case 'list_heartbeats':
     case 'search_summaries':
     case 'view_image':
-    case 'view_file': // it can save to the workspace, but only a download, which doing again is harmless
+    case 'read_file': // it can save to the workspace, but only a download, which doing again is harmless
     case 'metacog':
     case 'x_search':
     case 'bluesky':
@@ -766,7 +766,7 @@ function describeToolCall(name: string, input: any): [string, string] {
       return ['checked Bluesky DMs', ''];
     case 'fetch_url': return ['fetched', host(input.url)];
     case 'view_image': return ['looked at images', ''];
-    case 'view_file': return ['read a file from', host(input.url)];
+    case 'read_file': return input.url ? ['read a file from', host(input.url)] : ['read', clip(input.path)];
     // a verb of its own for each mode, so two in one reply aren't run together. a call missing its fields failed, so it's just the verb
     case 'metacog': {
       const list = (items: unknown) => (Array.isArray(items) ? items.map((item) => quote(item)).filter(Boolean).join(' / ') : '');
@@ -1131,7 +1131,7 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     toModelTool('fetch_url', localTools.fetchURL),
     // the same tool either way, but a model without vision is told it gets a description of the image, and can ask about it
     toModelTool('view_image', vision ? localTools.viewImage : localTools.viewImageCaptioned),
-    toModelTool('view_file', localTools.viewFile),
+    toModelTool('read_file', localTools.readFile), // offered without a workspace too, where it can still read urls
     toModelTool('list_counters', localTools.listCounters),
     toModelTool('counter', localTools.counter),
     toModelTool('metacog', localTools.metacog),
@@ -1342,7 +1342,7 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
           mcpTools = await loadMcpTools();
           tools = withMcpTools(mcpTools);
         }
-        // view_image's image and view_file's PDF are given to the model as they are, and left out of what's saved, since they're huge
+        // view_image's image and read_file's PDF are given to the model as they are, and left out of what's saved, since they're huge
         const image: string | undefined = typeof output === 'object' ? output?.image : undefined;
         const file: FilePart | undefined = typeof output === 'object' ? output?.file : undefined;
         const outputStr = typeof output === 'string' ? output : JSON.stringify(image || file ? { ...output, image: undefined, file: undefined } : output);

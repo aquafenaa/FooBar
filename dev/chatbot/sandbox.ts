@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 // name of the docker container the model's commands run in (see docker-compose.yml). unset means no sandbox, e.g. when developing locally
 const { SANDBOX_CONTAINER } = process.env;
 
-const MAX_OUTPUT_LENGTH = 4000; // characters of stdout and stderr each, kept from the end, since errors and results are usually last
+const MAX_OUTPUT_LENGTH = 4000; // characters of stdout and stderr each, kept from the end, since errors and results are usually last. a call can ask for more with maxOutput
 const MAX_NOTES_LENGTH = 4000; // characters of NOTES.md put in the prompt each reply
 const DEFAULT_TIMEOUT = 30; // seconds
 const MAX_TIMEOUT = 120;
@@ -19,8 +19,9 @@ function isSandboxEnabled(): boolean {
  * One workspace, shared by every attached server, like the main memories.
  * Arguments go straight to docker, never through a host shell, so the command is only ever interpreted by bash inside the container
  */
-function sandboxExec(command: string, options: { stdin?: string, env?: Record<string, string>, timeout?: number } = {}): Promise<SandboxResult> {
+function sandboxExec(command: string, options: { stdin?: string, env?: Record<string, string>, timeout?: number, maxOutput?: number } = {}): Promise<SandboxResult> {
   const timeout = Math.min(Math.max(options.timeout ?? DEFAULT_TIMEOUT, 1), MAX_TIMEOUT);
+  const maxOutput = options.maxOutput ?? MAX_OUTPUT_LENGTH;
 
   return new Promise((resolve, reject) => {
     // timeout runs inside the container, since killing `docker exec` here wouldn't stop the command there. -k kills it if it ignores SIGTERM
@@ -32,8 +33,8 @@ function sandboxExec(command: string, options: { stdin?: string, env?: Record<st
 
     let stdout = '';
     let stderr = '';
-    child.stdout.on('data', (chunk) => { stdout = (stdout + chunk).slice(-MAX_OUTPUT_LENGTH * 2); }); // keep memory bounded on huge output
-    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-MAX_OUTPUT_LENGTH * 2); });
+    child.stdout.on('data', (chunk) => { stdout = (stdout + chunk).slice(-maxOutput * 2); }); // keep memory bounded on huge output
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-maxOutput * 2); });
 
     // in case docker itself hangs. well past the in-container timeout, so that one normally fires first
     const killTimer = setTimeout(() => child.kill('SIGKILL'), (timeout + 15) * 1000);
@@ -44,10 +45,10 @@ function sandboxExec(command: string, options: { stdin?: string, env?: Record<st
       const exitCode = code ?? 137;
       resolve({
         exit_code: exitCode,
-        stdout: stdout.slice(-MAX_OUTPUT_LENGTH),
-        stderr: stderr.slice(-MAX_OUTPUT_LENGTH),
+        stdout: stdout.slice(-maxOutput),
+        stderr: stderr.slice(-maxOutput),
         timed_out: exitCode === 124 || exitCode === 137, // what timeout exits with after SIGTERM and SIGKILL
-        truncated: stdout.length > MAX_OUTPUT_LENGTH || stderr.length > MAX_OUTPUT_LENGTH,
+        truncated: stdout.length > maxOutput || stderr.length > maxOutput,
       });
     });
 

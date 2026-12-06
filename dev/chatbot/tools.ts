@@ -11,7 +11,7 @@ import { MAIN_SOURCE, findMemory, getMemories, isAttached } from './context';
 import { MAX_BOT_HEARTBEATS, removeHeartbeat, scheduleHeartbeat } from './heartbeat';
 import { MAX_TIMEOUT, isSandboxEnabled, sandboxExec } from './sandbox';
 import { captionImage, fetchImage } from './vision';
-import { FilePart, MAX_FILE_WORDS, viewFile } from './files';
+import { FilePart, MAX_FILE_BYTES, MAX_FILE_WORDS, downloadFile, fetchFilePart, formatSize } from './files';
 import { fromSummarySource, getSummaries } from './conversation';
 import { fetchServerChannel } from './dm';
 import { MAX_MCP_SERVERS, saveMcpServer } from './mcp';
@@ -727,34 +727,6 @@ const viewImageCaptioned = tool({
     url: zod.string().describe('Full URL of the image, including https://'),
     question: zod.string().optional().describe('Something specific to look for or answer about the image'),
   }),
-});
-
-const viewFileTool = tool({
-  description: `Read a file at a URL. Text and code files up to ${MAX_FILE_WORDS.toLocaleString('en-US')} words come back as their text, and PDFs are attached to the result. `
-    + `Anything longer, or that isn't text or a PDF (zip, audio, spreadsheets...), is downloaded into your workspace's downloads folder instead, and you're told its path, so you can work with it there. `
-    + 'Use it on files you find mid-response, or to read an older file from the conversation again, which are shown as "(url) [file: name, size]". Files up to 10MB can be read.',
-  inputExamples: [
-    { input: { url: 'https://example.com/data/report.pdf' } },
-  ],
-  inputSchema: zod.object({
-    url: zod.string().describe('Full URL of the file, including https://'),
-  }),
-  contextSchema: replyContextSchema,
-  execute: async (input: { url: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message: string, content?: string, saved_to?: string, file?: FilePart }> => {
-    // the workspace is only for attached servers, like the sandbox tools. without it, long text is cut short, and anything else can't be read
-    const canSave = isSandboxEnabled() && (isAttached(context.server_id) || !!context.dm);
-    try {
-      const viewed = await viewFile(input.url, canSave);
-      if (viewed.saved) return { result: 'success', saved_to: viewed.saved, message: `It's too long or not readable here, so it was saved to your workspace at ${viewed.saved}.` };
-      if (viewed.part?.type === 'input_text') return { result: 'success', content: viewed.part.text, message: `Read ${viewed.name}.` };
-      return { result: 'success', file: viewed.part, message: `${viewed.name} is attached.` };
-    } catch (error: any) {
-      return {
-        result: 'failure',
-        message: error?.name === 'TimeoutError' ? 'Fetching the file timed out.' : `Couldn't read the file: ${error?.message ?? error}`,
-      };
-    }
-  },
 });
 
 // X's API bills $0.005 per post returned, and won't return fewer than 10, so every search costs about 5 cents
@@ -3180,7 +3152,7 @@ const DETACHED_MESSAGE = 'The workspace is only available in servers attached to
 const runCommand = tool({
   description: `Run a bash command in your workspace, and get back its output. ${SANDBOX_DESCRIPTION} `
     + 'Each command runs in a fresh shell that starts in /workspace, so cd, variables, and activated venvs don\'t carry over between commands: chain them with && in one command when you need them. '
-    + `Output is cut to the last 4000 characters. Commands are stopped after the timeout (default 30 seconds, at most ${MAX_TIMEOUT}).`,
+    + `Output is cut to the last 4000 characters, so look at files with read_file rather than cat. Commands are stopped after the timeout (default 30 seconds, at most ${MAX_TIMEOUT}).`,
   inputExamples: [
     { input: { command: 'ls -la' } },
     { input: { command: 'python3 scripts/stats.py data.csv', timeout: 60 } },
@@ -3264,7 +3236,7 @@ print(matches)
 const editFile = tool({
   description: 'Change part of a file in your workspace by replacing exact text, leaving the rest of the file as it is. '
     + 'Use this rather than write_file for existing files, so nothing gets lost in rewriting them. old_text has to match the file exactly, including whitespace, and only once unless replace_all is set: '
-    + 'if it doesn\'t, the file isn\'t changed. Command output is cut to the last 4000 characters, so to see the exact text in a long file, read it in parts with sed -n \'100,200p\' file or find it with grep -n.',
+    + 'if it doesn\'t, the file isn\'t changed. To see the exact text first, use read_file, or find it in a long file with grep -n through run_command.',
   inputExamples: [
     { input: { path: 'NOTES.md', old_text: '- Working on: a dice roller', new_text: '- Finished: a dice roller' } },
     { input: { path: 'scripts/stats.py', old_text: 'old_name', new_text: 'new_name', replace_all: true } },
@@ -3292,6 +3264,136 @@ const editFile = tool({
         : { result: 'failure', message: stderr.trim() || `Editing the file failed with code ${exit_code}.` };
     } catch (error: any) {
       return { result: 'failure', message: `The workspace isn't available: ${error?.message ?? error}` };
+    }
+  },
+});
+
+// done inside the container, like EDIT_SCRIPT, since command output is kept from the end, which would cut off the start of what was asked for.
+// this stops at LIMIT characters from the start instead, and says where, so the rest can be read next. it reads on to the end to count the lines.
+// ascii-only JSON, so a character split between chunks of output can't break it
+const READ_SCRIPT = `
+import json, os, sys
+
+path = os.environ['FILE']
+start, end, limit = int(os.environ['START']), int(os.environ['END']), int(os.environ['LIMIT'])
+
+try:
+    with open(path, 'rb') as file:
+        if file.read(5) == b'%PDF-':
+            print(json.dumps({'kind': 'pdf'}))
+            sys.exit()
+
+    lines, size, total, last, cut, line_cut = [], 0, 0, 0, False, False
+    with open(path, encoding='utf-8', newline='') as file:
+        for number, line in enumerate(file, 1):
+            total = number
+            if chr(0) in line:
+                print(json.dumps({'kind': 'binary'}))
+                sys.exit()
+            if number < start or (end and number > end) or cut:
+                continue
+            if size + len(line) > limit:
+                cut = True
+                if not lines:
+                    # one line longer than the limit on its own, e.g. minified code: its start is better than nothing
+                    lines.append(line[:limit])
+                    last, line_cut = number, True
+                continue
+            lines.append(line)
+            size += len(line)
+            last = number
+except UnicodeDecodeError:
+    print(json.dumps({'kind': 'binary'}))
+    sys.exit()
+except OSError as error:
+    sys.exit(f'Could not read {path}: {error.strerror or error}')
+
+if total and start > total:
+    sys.exit(f'start_line {start} is past the end of {path}, which has {total} lines.')
+print(json.dumps({'kind': 'text', 'content': ''.join(lines), 'end_line': last, 'total_lines': total, 'cut': cut, 'line_cut': line_cut}))
+`;
+const MAX_READ_LENGTH = 40_000; // characters read_file gives at once, about MAX_FILE_WORDS words
+
+type ReadFileResult = {
+  result: 'success' | 'failure',
+  message: string,
+  path?: string,
+  content?: string,
+  start_line?: number,
+  end_line?: number,
+  total_lines?: number,
+  file?: FilePart,
+};
+
+const readFile = tool({
+  description: 'Read a text file, from your workspace by its path, or from anywhere by its URL. A URL is downloaded into your workspace\'s downloads folder first, '
+    + 'and read from there, and you\'re told its path, so you can work with it afterwards (with edit_file or run_command). '
+    + `Up to ${MAX_READ_LENGTH.toLocaleString('en-US')} characters come back at once: for a longer file, or only part of one, give start_line and end_line, `
+    + 'and the result says which lines it gave and how many the file has. A PDF from a URL is attached to the result rather than read as lines. '
+    + 'Use it on files you find mid-response, or to read an older file from the conversation again, which are shown as "(url) [file: name, size]". '
+    + `Without a workspace (in servers not attached to the shared context), only URLs can be read, up to ${formatSize(MAX_FILE_BYTES)}, and text is cut to the first ${MAX_FILE_WORDS.toLocaleString('en-US')} words.`,
+  inputExamples: [
+    { input: { path: 'NOTES.md' } },
+    { input: { path: 'scripts/stats.py', start_line: 120, end_line: 200 } },
+    { input: { url: 'https://example.com/data/report.pdf' } },
+  ],
+  inputSchema: zod.object({
+    path: zod.string().optional().describe('Path of a file in your workspace, relative to /workspace. Give this or url'),
+    url: zod.string().optional().describe('Full URL of a file to download and read, including https://. Give this or path'),
+    start_line: zod.number().int().min(1).optional().describe('First line to read, counting from 1. Default 1'),
+    end_line: zod.number().int().min(1).optional().describe('Last line to read, included. Default the end of the file'),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { path?: string, url?: string, start_line?: number, end_line?: number }, { context }: { context: ReplyContext }): Promise<ReadFileResult> => {
+    const url = input.url?.trim();
+    let path = input.path?.trim();
+    if (!url === !path) return { result: 'failure', message: url ? 'Give either a path or a url, not both.' : 'Give a path or a url to read.' };
+    const start = input.start_line ?? 1;
+    if (input.end_line && input.end_line < start) return { result: 'failure', message: 'end_line can\'t be before start_line.' };
+
+    const canSave = isSandboxEnabled() && (isAttached(context.server_id) || !!context.dm); // a DM with the bot's owner always can
+    try {
+      // without a workspace, a url is read here instead: its text, cut short when it's long, or the PDF
+      if (url && !canSave) {
+        const { part, name } = await fetchFilePart(url);
+        return part.type === 'input_text' ? { result: 'success', content: part.text, message: `Read ${name}.` } : { result: 'success', file: part, message: `${name} is attached.` };
+      }
+      if (!canSave) return { result: 'failure', message: isSandboxEnabled() ? DETACHED_MESSAGE : 'There\'s no workspace, so only URLs can be read.' };
+      if (url) path = await downloadFile(url);
+
+      // like edit_file, the path goes in as a variable, so it's never parsed as bash. room for the content escaped as JSON, at worst 12 characters each
+      const { exit_code, stdout, stderr, truncated } = await sandboxExec('python3 -c "$READ_SCRIPT"', {
+        env: { FILE: path!, START: String(start), END: String(input.end_line ?? 0), LIMIT: String(MAX_READ_LENGTH), READ_SCRIPT },
+        timeout: 30,
+        maxOutput: MAX_READ_LENGTH * 12 + 1000,
+      });
+      if (exit_code !== 0) return { result: 'failure', path: url ? path : undefined, message: stderr.trim() || `Reading the file failed with code ${exit_code}.` };
+      if (truncated) return { result: 'failure', path, message: 'The file\'s contents came back cut short. Try a smaller range of lines.' };
+      const read = JSON.parse(stdout);
+
+      if (read.kind === 'pdf') {
+        if (!url) return { result: 'failure', path, message: `${path} is a PDF, so it can't be read as text. Get its text with run_command, e.g. pdftotext (in apt's poppler-utils).` };
+        try {
+          const { part } = await fetchFilePart(url); // downloaded again here, since the sandbox's output is too small for a whole PDF
+          return { result: 'success', path, file: part, message: `It's a PDF, so it's attached. It's also saved in your workspace at ${path}.` };
+        } catch (error: any) {
+          return { result: 'success', path, message: `It's a PDF that couldn't be attached (${error?.message ?? error}), so it was only saved to your workspace at ${path}. Get its text there with run_command, e.g. pdftotext (in apt's poppler-utils).` };
+        }
+      }
+      if (read.kind === 'binary') {
+        return url
+          ? { result: 'success', path, message: `It isn't text, so it was saved to your workspace at ${path}, to work with there through run_command.` }
+          : { result: 'failure', path, message: `${path} isn't a text file, so it can't be read here. Work with it through run_command.` };
+      }
+
+      if (!read.total_lines) return { result: 'success', path, content: '', total_lines: 0, message: `${path} is empty.` };
+      const notes = [`Lines ${start}-${read.end_line} of ${read.total_lines} in ${path}.`];
+      if (read.line_cut) notes.push(`Line ${read.end_line} alone is over ${MAX_READ_LENGTH.toLocaleString('en-US')} characters, so only its start is shown: get the rest with run_command, e.g. cut -c.`);
+      else if (read.cut) notes.push(`It stopped at ${MAX_READ_LENGTH.toLocaleString('en-US')} characters: read on from start_line ${read.end_line + 1}.`);
+      return { result: 'success', path, content: read.content, start_line: start, end_line: read.end_line, total_lines: read.total_lines, message: notes.join(' ') };
+    } catch (error: any) {
+      if (error?.name === 'TimeoutError') return { result: 'failure', message: 'Fetching the file timed out.' };
+      return { result: 'failure', message: url ? `Couldn't read the file: ${error?.message ?? error}` : `The workspace isn't available: ${error?.message ?? error}` };
     }
   },
 });
@@ -3339,4 +3441,4 @@ const addMcpTool = tool({
 });
 
 export { LocalTool };
-export default { addMcpTool, reactToMessage, changeNickname, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, viewFile: viewFileTool, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, writeFile, editFile };
+export default { addMcpTool, reactToMessage, changeNickname, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, readFile, writeFile, editFile };

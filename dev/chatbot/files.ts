@@ -187,16 +187,20 @@ function withFiles(content: string, files: KeptFile[]): { text: string, parts: F
 }
 
 /**
- * A file at a url, for view_file: the text or PDF to give the model, or where it was saved in the sandbox when it's too big
- * or unreadable. Throws if it can't be downloaded, or can't be given or saved
+ * A file at a url, for read_file, read here rather than in the sandbox: its text, cut short when it's long, or the PDF itself.
+ * Used without a workspace, and to attach a PDF. Throws if it can't be downloaded, or is too big or unreadable
  */
-async function viewFile(url: string, canSave: boolean): Promise<{ part?: FilePart, saved?: string, name: string }> {
+async function fetchFilePart(url: string): Promise<{ part: FilePart, name: string }> {
   const name = nameFromURL(url);
   const loaded = await loadFile(url);
-  const kept = loaded.kind === 'pdf' || (loaded.kind === 'text' && (loaded.words <= MAX_FILE_WORDS || !canSave)) ? keepFile(loaded, url, name) : undefined;
-  if (kept) return { part: filePart(kept), name };
-  if (!canSave) throw new Error(loaded.kind === 'too_large' ? `it's over ${formatSize(MAX_FILE_BYTES)}` : 'it isn\'t text or a PDF, so it can\'t be read');
-  return { saved: await saveToSandbox(url, name), name };
+  const kept = keepFile(loaded, url, name);
+  if (!kept) throw new Error(loaded.kind === 'too_large' ? `it's over ${formatSize(MAX_FILE_BYTES)}` : 'it isn\'t text or a PDF, so it can\'t be read');
+  return { part: filePart(kept), name };
 }
 
-export { FilePart, KeptFile, MAX_FILE_WORDS, describeFiles, withFiles, viewFile };
+// a file at a url, for read_file, downloaded into the sandbox's downloads folder. returns its path, relative to /workspace
+async function downloadFile(url: string): Promise<string> {
+  return saveToSandbox(url, nameFromURL(url));
+}
+
+export { FilePart, KeptFile, MAX_FILE_BYTES, MAX_FILE_WORDS, describeFiles, withFiles, fetchFilePart, downloadFile, formatSize };

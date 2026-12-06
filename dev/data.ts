@@ -1178,6 +1178,12 @@ const updateDatabase = db.transaction(() => {
     });
     db.pragma('user_version = 21');
   }
+  if (currentVersion < 22) {
+    // view_file became read_file, which reads workspace files too. a server that turned it off keeps it off
+    db.prepare('UPDATE OR IGNORE ChatbotTool SET tool_name = \'read_file\' WHERE tool_name = \'view_file\'').run();
+    db.prepare('DELETE FROM ChatbotTool WHERE tool_name = \'view_file\'').run();
+    db.pragma('user_version = 22');
+  }
 });
 
 export {
