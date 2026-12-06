@@ -3,11 +3,11 @@ import cron from 'node-cron';
 import { z as zod } from 'zod';
 import { OpenResponsesResult, ResponsesRequest } from '@openrouter/sdk/models';
 
-import { ToolDefault, getChatbot, getEnabledTools, getConversationByChannel, getConversationFiles, getConversationMessages, getConversationTokenCount, getIndexChannel, getIndexMessage, getIndexRole, getIndexUser, getNextChannelRef, getNextMessageRef, getNextRoleRef, getNextUserRef, getSubscribersAmong, insertConversationMessage, insertConversationFile, insertConversationToolResult, updateConversationMessageContent, insertIndexChannel, insertIndexMessage, insertIndexRole, insertIndexUser, resolveChannelRef, resolveRoleRef, resolveUserRef, upsertConversation, upsertDiscordUser } from '../data';
+import { ToolDefault, getChatbot, getEnabledTools, getConversationByChannel, getConversationFiles, getConversationMessages, getConversationTokenCount, getConversationToolResults, getIndexChannel, getIndexMessage, getIndexRole, getIndexUser, getNextChannelRef, getNextMessageRef, getNextRoleRef, getNextUserRef, getSubscribersAmong, insertConversationMessage, insertConversationFile, insertConversationToolResult, updateConversationMessageContent, insertIndexChannel, insertIndexMessage, insertIndexRole, insertIndexUser, resolveChannelRef, resolveRoleRef, resolveUserRef, upsertConversation, upsertDiscordUser } from '../data';
 import { ChatbotTable, ConversationMessageTable, ConversationTable, ConversationToolResultTable, HeartbeatTable } from '../types/schema';
 import { estimateTokens, millisToCronSchedule, safeFetch, splitPoint, trackFence } from '../utils';
 import { discordClient, openRouter } from '..';
-import { MAX_EMBED_LENGTH, PromptToolResult, compactToolResults, endConversation, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
+import { MAX_EMBED_LENGTH, PromptToolResult, compactToolResults, digestToolResults, endConversation, waitForCompaction, waitForSummary, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
 import localTools, { LocalTool } from './tools';
 import { getMemories, isAttached } from './context';
 import { AUTO_EFFORT, judgeEffort } from './effort';
@@ -24,6 +24,9 @@ const PADDING_LENGTH = 8;
 // what the model writes to end one Discord message and start the next. <|...|> marks what it writes, unlike the XML tags it's shown
 const NEW_MESSAGE_TOKEN = '<|new_message|>';
 const MAX_TOOL_STEPS = 50; // number of model calls allowed per reply, when it keeps asking for tools
+// tokens of tool output within one reply before its older results are compacted to digests, so a long task doesn't keep growing its prompt
+const MAX_REPLY_TOOL_TOKENS = 20_000;
+const KEEP_FULL_TOOL_RESULTS = 10; // the latest results a reply always keeps in full when it compacts, so it has what it needs to carry on
 // only whitespace, or characters that show as nothing (zero-width spaces, the braille blank...)
 const BLANK_MESSAGE = /^[\s\u200B-\u200D\u2060\uFEFF\u2800]*$/;
 const MAX_TOOL_SYNOPSIS_LENGTH = 300; // characters of the line under the tool list, saying what they were used for
@@ -528,7 +531,8 @@ type ReplyTrigger = {
   onStatus?: (status: string) => void, // told what the reply is doing (e.g. which tool it's using), for a live status message
   control?: ReplyControl, // its Stop and Cancel buttons
 } & (
-  { message: Message, reference?: Message<boolean>, context: Message<boolean>[] } // context: recent messages before it
+  // context: recent messages before it. continuation: the reply to it is being continued with ⏩, rather than written from the start
+  { message: Message, reference?: Message<boolean>, context: Message<boolean>[], continuation?: Continuation }
   // a heartbeat isn't shown the channel. it can look with fetch_channel or search_channel
   // the caller picks the heartbeat's conversation id, so it can settle the conversation even if this fails partway
   | { heartbeat: HeartbeatTable, conversation_id: string });
@@ -536,6 +540,20 @@ type ReplyTrigger = {
 interface GeneratedReply {
   conversation_id: string,
   chunks: string[], // the reply split into Discord-sized messages. empty if there's nothing to send
+  stopReason?: StopReason, // why it ended before the model was done, if it did
+  // its own tool results, as they were when it finished, for continuing it even after its conversation is summarized (which deletes them)
+  toolResults: ConversationToolResultTable[],
+}
+
+// why a reply ended before the model was done: Stop was pressed, it ran out of tool rounds, or its response was cut off (e.g. out of output tokens)
+type StopReason = 'stopped' | 'max_steps' | 'cut_off';
+
+// a reply being continued from where it ended, with ⏩
+interface Continuation {
+  conversation_id: string, // the conversation it was written in, which may have ended since
+  // its messages. their status makes them look like a reply still being written, but they're given as they were before it, since they're what's continued
+  messageIDs: Snowflake[],
+  toolResults: ConversationToolResultTable[], // its tool results so far, from GeneratedReply. given again if their conversation has ended
 }
 
 // how a reply still being written can be cut short, by the buttons on its status message (see replies.ts)
@@ -864,6 +882,12 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   const recentMessages = 'context' in trigger ? trigger.context : [];
   const heartbeat = 'heartbeat' in trigger ? trigger.heartbeat : undefined;
   const heartbeatConversationID = 'heartbeat' in trigger ? trigger.conversation_id : undefined;
+  const continuation = 'continuation' in trigger ? trigger.continuation : undefined;
+  // a continued reply waits for any digests or summary still being written about what it did so far, so it's given them
+  const continuedConversations = [...new Set([continuation?.conversation_id, ...continuation?.toolResults.map((result) => result.conversation_id) ?? []])]
+    .filter((id): id is string => !!id);
+  await Promise.all(continuedConversations.map(waitForCompaction));
+  const continuedSummaries = (await Promise.all(continuedConversations.map(waitForSummary))).filter((summary) => !!summary);
 
   const chatbot = getChatbot(serverID)!;
   const model = chatbot.model ?? DEFAULT_MODEL;
@@ -932,7 +956,8 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   // filtered before captioning, so messages already saved (with their captions) aren't captioned again
   const uniqueContext: ConversationMessageTable[] = await Promise.all(recentMessages.filter((txt) => !conversationContext.find((convoTxt) => convoTxt.message_id === txt.id))
     .map(async (ctx) => {
-      const content = writingMessages.has(ctx.id) ? WRITING_PLACEHOLDER : await describe(ctx);
+      const writing = writingMessages.has(ctx.id) && !continuation?.messageIDs.includes(ctx.id);
+      const content = writing ? WRITING_PLACEHOLDER : await describe(ctx);
 
       return {
         conversation_id: conversation.conversation_id,
@@ -1013,6 +1038,12 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     return undefined;
   });
   const relevantSummaries = getRelevantSummaries(conversation, promptEmbedding);
+  // a continued reply whose conversation has ended: that conversation's summary is what's left of it, so it's always given
+  continuedSummaries.forEach((summary) => {
+    if (summary.conversation_id === conversation.conversation_id || relevantSummaries.some((given) => given.conversation_id === summary.conversation_id)) return;
+    relevantSummaries.push(summary);
+  });
+  relevantSummaries.sort((a, b) => a.timestamp - b.timestamp);
   const relevantMessages = (() => {
     try {
       return getRelevantMessages(conversation, promptEmbedding);
@@ -1026,7 +1057,13 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   conversationContext.sort((msg1, msg2) => msg1.timestamp - msg2.timestamp);
 
   // the latest results in full, and older ones by their digest, so a long conversation's prompt doesn't keep growing. the full results are still kept for the summary
-  const toolContext = splitToolResults(getVisibleToolResults(conversation.conversation_id));
+  // a continued reply's tool results from a conversation that's since ended are given again, since summarizing deletes them.
+  // as they are now if they're still there (e.g. with newer digests), or as they were when the reply finished
+  const live = new Map(continuedConversations.filter((id) => id !== conversation.conversation_id)
+    .flatMap((id) => getConversationToolResults(id)).map((result) => [result.tool_call_id, result]));
+  const carriedResults = (continuation?.toolResults ?? []).filter((result) => result.conversation_id !== conversation.conversation_id)
+    .map((result) => live.get(result.tool_call_id) ?? result);
+  const toolContext = splitToolResults([...carriedResults, ...getVisibleToolResults(conversation.conversation_id)].sort((a, b) => a.timestamp - b.timestamp));
   const filesOf = (messageID: string) => pendingFiles.get(messageID) ?? getConversationFiles(conversation.conversation_id, messageID);
   const agentInput = await formatInput(guild, channel, conversation, referenceMessage, toolContext, conversationContext, vision, filesOf);
   const indexMsg = agentInput.shift()!;
@@ -1165,8 +1202,15 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   const messages = agentInput as ModelInput[];
   // the heartbeat goes in as the last turn, in place of a message to answer. it isn't saved, so it never looks like something a person said
   if (heartbeat) messages.push({ role: 'user', content: heartbeatTurn(heartbeat) });
+  // a continuation is given nothing more: its input ends with the reply so far, as the model's own turns, for it to carry on from
 
   let streamStr = '';
+  let stopReason: StopReason | undefined;
+  let ended = false; // the loop ended on its own, rather than running out of steps
+
+  // this reply's own tool results, where they are in messages, so older ones can be compacted to digests as it goes
+  const replyResults: { index: number, result: ConversationToolResultTable, compacted: boolean }[] = [];
+  const savedResults = new Map<string, ConversationToolResultTable>(); // by call id, as saved
   const toolCalls = trigger.control?.toolCalls ?? []; // for the header above the reply, and the live one on its status
 
   const { stop, cancel, restart, toolCallIDs } = trigger.control ?? {};
@@ -1313,11 +1357,17 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     // even if it asks for a tool anyway, it gets no more calls
     if (finishing) {
       if (!streamStr.trim()) streamStr = STOPPED_EMPTY_REPLY;
+      stopReason = 'stopped';
+      ended = true;
       break;
     }
 
     const toolUses = output.filter((item) => item.type === 'function_call');
-    if (response.status !== 'completed' || toolUses.length === 0) break;
+    if (response.status !== 'completed') stopReason = 'cut_off';
+    if (response.status !== 'completed' || toolUses.length === 0) {
+      ended = true;
+      break;
+    }
 
     // run each requested tool, then hand the results back for the next step.
     // after Stop, ones not started yet are skipped, and ones still running are given up on. they finish in the background, and still take effect
@@ -1350,13 +1400,15 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
         const file: FilePart | undefined = typeof output === 'object' ? output?.file : undefined;
         const outputStr = typeof output === 'string' ? output : JSON.stringify(image || file ? { ...output, image: undefined, file: undefined } : output);
 
-        saveToolResult({
+        const saved = {
           conversation_id: conversation.conversation_id,
           timestamp: Date.now(),
           tool_call_id: toolUse.callId,
           tool_name: toolUse.name,
           output: outputStr,
-        }, input);
+        };
+        saveToolResult(saved, input);
+        savedResults.set(toolUse.callId, { ...saved, input: input === undefined ? undefined : JSON.stringify(input) });
         list();
         return {
           type: 'function_call_output',
@@ -1373,9 +1425,32 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     abort?.throwIfAborted();
 
     // a stopped reply is told why its tools stopped, and that it has to answer now
+    const firstResult = messages.length + output.length;
     messages.push(...output as ModelInput[], ...toolResults, ...(stop?.aborted ? [{ role: 'user' as const, content: STOPPED_NOTE }] : []));
+    toolUses.forEach((toolUse, i) => {
+      const result = savedResults.get(toolUse.callId);
+      if (result) replyResults.push({ index: firstResult + i, result, compacted: false });
+    });
+
+    // once this reply's tool output gets too big, everything but its latest results is swapped for digests, and it carries on
+    const full = replyResults.filter((entry) => !entry.compacted);
+    if (!stop?.aborted && full.reduce((sum, entry) => sum + estimateTokens(entry.result.output), 0) > MAX_REPLY_TOOL_TOKENS) {
+      const older = replyResults.slice(0, -KEEP_FULL_TOOL_RESULTS).filter((entry) => !entry.compacted);
+      if (older.length > 0) {
+        showStatus('-# compacting tool results...');
+        const digests = await digestToolResults(older.map((entry) => entry.result)); // saved too, so later replies have them
+        older.forEach((entry) => {
+          const digest = digests.get(entry.result.tool_call_id);
+          if (!digest) return; // left in full, and tried again next round
+          entry.compacted = true;
+          messages[entry.index] = { type: 'function_call_output', callId: entry.result.tool_call_id, output: `(compacted to a note, to save space) ${digest}` };
+        });
+        abort?.throwIfAborted();
+      }
+    }
   }
   abort?.throwIfAborted();
+  if (!ended) stopReason = 'max_steps';
 
   // skip any message deleted while the reply was generating, since its delete event found nothing to delete yet
   // each message's files right after it, since they need it saved first
@@ -1389,6 +1464,10 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   // every reply resends the whole conversation, so once it's this big, wrap it up into a summary and start fresh.
   // a heartbeat's conversation is summarized as soon as it's sent anyway
   // tool results count as they're shown: the newest in full, older ones by their digest
+  // read before the conversation can be summarized below, which deletes them
+  const ownCallIDs = new Set(toolCallIDs ?? []);
+  const toolResults = getConversationToolResults(conversation.conversation_id).filter((result) => ownCallIDs.has(result.tool_call_id));
+
   if (!heartbeat) {
     if (getConversationTokenCount(conversation.conversation_id) + getToolResultTokenCount(conversation.conversation_id) > MAX_CONVERSATION_TOKENS) {
       endConversation(conversation).catch((error) => console.error(error)); // in the background, so it doesn't hold up anything
@@ -1400,10 +1479,12 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
 
   // a heartbeat with nothing worth saying stays silent. its caller decides whether there's anything to summarize
   const replyText = streamStr.trim();
-  if (heartbeat && (!replyText || replyText.replace(/[.!]+$/, '') === HEARTBEAT_OK)) return { conversation_id: conversation.conversation_id, chunks: [] };
+  if (heartbeat && (!replyText || replyText.replace(/[.!]+$/, '') === HEARTBEAT_OK)) return { conversation_id: conversation.conversation_id, chunks: [], toolResults };
 
-  const chunks = await formatResponse(conversation.conversation_id, [formatToolHeader(toolCalls), streamStr].filter(Boolean).join('\n\n'));
-  return { conversation_id: conversation.conversation_id, chunks };
+  // a continuation goes on right after the reply's text, so the tools it used are listed at its end, in a paragraph of their own
+  const header = formatToolHeader(toolCalls);
+  const chunks = await formatResponse(conversation.conversation_id, (continuation ? [streamStr, header] : [header, streamStr]).filter(Boolean).join('\n\n'));
+  return { conversation_id: conversation.conversation_id, chunks, stopReason, toolResults };
 }
 
-export { ReplyControl, TOOL_GROUPS, toolDefaults,THINKING_STATUS, TYPING_STATUS, STOPPED_STATUS, setWriting, getEmbedding, getEmbeddings, formatReactions, formatResponse, resolveRefs, chatbotMentions, generateReply, isAllowedServer, markMessageDeleted };
+export { Continuation, GeneratedReply, ReplyControl, StopReason, splitLongMessage, TOOL_GROUPS, toolDefaults,THINKING_STATUS, TYPING_STATUS, STOPPED_STATUS, setWriting, getEmbedding, getEmbeddings, formatReactions, formatResponse, resolveRefs, chatbotMentions, generateReply, isAllowedServer, markMessageDeleted };

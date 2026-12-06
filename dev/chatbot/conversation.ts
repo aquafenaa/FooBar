@@ -141,29 +141,21 @@ function getToolResultTokenCount(conversation_id: string): number {
   return splitToolResults(getVisibleToolResults(conversation_id)).reduce((sum, result) => sum + estimateTokens(toolResultText(result).text), 0);
 }
 
-const compacting = new Set<string>(); // conversations being compacted, so two replies close together don't digest the same results twice
+// conversations being compacted, so two replies close together don't digest the same results twice, and a continued reply can wait for it
+const compacting = new Map<string, Promise<void>>();
 
 /**
- * Writes digests for every tool result that's aged out of the full window and doesn't have one yet, with the summary model.
- * Run in the background after a reply. A batch that fails is left for the next reply to try again
+ * Digests for tool results, with the summary model, in batches. Saved to the database as they're written, and returned by tool_call_id.
+ * A batch that fails is left out, so its results stay as they are
  */
-async function compactToolResults(conversation_id: string): Promise<void> {
-  if (compacting.has(conversation_id)) return;
-  compacting.add(conversation_id);
-
-  try {
-    // digested from the raw output, so a discard note (which can change) is added when it's shown, not baked in
-    const raw = new Map(getConversationToolResults(conversation_id).map((result) => [result.tool_call_id, result]));
-    const pending = splitToolResults(getVisibleToolResults(conversation_id))
-      .filter((result) => result.compacted && !result.digest)
-      .map((result) => raw.get(result.tool_call_id)!);
-
-    for (let i = 0; i < pending.length; i += DIGEST_BATCH_SIZE) {
-      const batch = pending.slice(i, i + DIGEST_BATCH_SIZE);
-      const transcript = batch.map((result, j) => `<tool_result n="${j + 1}" name="${result.tool_name}" time="${new Date(result.timestamp).toLocaleString()}">`
-        + `${result.input ? `\n<input>${result.input.substring(0, MAX_DIGEST_INPUT_LENGTH)}</input>` : ''}`
-        + `\n<output>${result.output.substring(0, MAX_TOOL_RESULT_LENGTH)}</output>\n</tool_result>`).join('\n');
-
+async function digestToolResults(results: ConversationToolResultTable[]): Promise<Map<string, string>> {
+  const written = new Map<string, string>();
+  for (let i = 0; i < results.length; i += DIGEST_BATCH_SIZE) {
+    const batch = results.slice(i, i + DIGEST_BATCH_SIZE);
+    const transcript = batch.map((result, j) => `<tool_result n="${j + 1}" name="${result.tool_name}" time="${new Date(result.timestamp).toLocaleString()}">`
+      + `${result.input ? `\n<input>${result.input.substring(0, MAX_DIGEST_INPUT_LENGTH)}</input>` : ''}`
+      + `\n<output>${result.output.substring(0, MAX_TOOL_RESULT_LENGTH)}</output>\n</tool_result>`).join('\n');
+    try {
       const response = await openRouter.beta.responses.send({
         responsesRequest: {
           model: SUMMARY_MODEL,
@@ -174,7 +166,6 @@ async function compactToolResults(conversation_id: string): Promise<void> {
           input: [{ role: 'user', content: transcript }],
         },
       });
-
       // whatever notes came back are kept, even if some are missing
       const notes = parseDigests(responseText(response));
       const digests = batch.flatMap((result, j) => {
@@ -182,10 +173,35 @@ async function compactToolResults(conversation_id: string): Promise<void> {
         return typeof note === 'string' && note.trim() ? [{ tool_call_id: result.tool_call_id, digest: note.trim().substring(0, MAX_DIGEST_LENGTH) }] : [];
       });
       setToolResultDigests(digests); // a result cleared by a summary in the meantime is simply not found
+      digests.forEach(({ tool_call_id, digest }) => written.set(tool_call_id, digest));
+    } catch (error: any) {
+      console.error(`Digesting tool results failed: ${error?.message ?? error}`);
     }
-  } finally {
-    compacting.delete(conversation_id);
   }
+  return written;
+}
+
+/**
+ * Writes digests for every tool result that's aged out of the full window and doesn't have one yet, with the summary model.
+ * Run in the background after a reply. A batch that fails is left for the next reply to try again
+ */
+function compactToolResults(conversation_id: string): Promise<void> {
+  const running = compacting.get(conversation_id);
+  if (running) return running;
+
+  // digested from the raw output, so a discard note (which can change) is added when it's shown, not baked in
+  const raw = new Map(getConversationToolResults(conversation_id).map((result) => [result.tool_call_id, result]));
+  const pending = splitToolResults(getVisibleToolResults(conversation_id))
+    .filter((result) => result.compacted && !result.digest)
+    .map((result) => raw.get(result.tool_call_id)!);
+  const compaction = digestToolResults(pending).then(() => undefined).finally(() => compacting.delete(conversation_id));
+  compacting.set(conversation_id, compaction);
+  return compaction;
+}
+
+// waits for compactToolResults if it's still writing a conversation's digests, so a continued reply is given them
+async function waitForCompaction(conversation_id: string): Promise<void> {
+  await compacting.get(conversation_id)?.catch(() => undefined);
 }
 
 // the JSON object of notes, even if the model wrapped it in a code block or added text around it
@@ -264,7 +280,29 @@ async function embedConversationMessages(messages: ConversationMessageTable[]): 
  * Called by the conversation's cron task once it expires.
  * Returns the summary, or undefined if there was nothing to summarize.
 */
-async function summarizeConversation(conversation_id: string): Promise<string | undefined> {
+function summarizeConversation(conversation_id: string): Promise<string | undefined> {
+  const running = summarizing.get(conversation_id);
+  if (running) return running;
+  const summary = writeSummary(conversation_id).finally(() => summarizing.delete(conversation_id));
+  summarizing.set(conversation_id, summary);
+  return summary;
+}
+
+// summaries still being written, by conversation, so a reply that continues one can wait for it (see waitForSummary)
+const summarizing = new Map<string, Promise<string | undefined>>();
+
+/**
+ * A conversation's summary, waiting for it first if it's still being written. Undefined if it has none, e.g. it's still going,
+ * or summarizing it failed. For continuing a reply after its conversation was ended, whose tool results only the summary has now
+ */
+async function waitForSummary(conversation_id: string): Promise<ConversationSummaryTable | undefined> {
+  await summarizing.get(conversation_id)?.catch(() => undefined);
+  const conversation = getConversation(conversation_id);
+  if (!conversation?.source_id) return undefined;
+  return getConversationSummary(conversation_id, toSummarySource(conversation)!) ?? getConversationSummary(conversation_id, toSummarySource(conversation, true)!);
+}
+
+async function writeSummary(conversation_id: string): Promise<string | undefined> {
   const conversation = getConversation(conversation_id);
   if (!conversation?.source_id) return;
 
@@ -432,4 +470,4 @@ function toBlob(vector: number[] | undefined) {
   return Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
 }
 
-export { MAX_EMBED_LENGTH, PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob };
+export { MAX_EMBED_LENGTH, PromptToolResult, summarizeConversation, waitForSummary, endConversation, getRelevantSummaries, getRelevantMessages, getSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, digestToolResults, waitForCompaction, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob };

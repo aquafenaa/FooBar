@@ -2,7 +2,7 @@ import { BaseMessageOptions, Channel, ChannelType, Client, EmbedBuilder, Events,
 import cron from 'node-cron';
 
 import { commandMap, dmCommandMap } from './commands';
-import { THINKING_STATUS, generateReply, isAllowedServer, markMessageDeleted } from './chatbot/chatbot';
+import { GeneratedReply, THINKING_STATUS, generateReply, isAllowedServer, markMessageDeleted } from './chatbot/chatbot';
 import { loadHeartbeats } from './chatbot/heartbeat';
 import { PendingReply, discardToolResults, forgetReply, nextAttempt, restartReply, handleReplyButton, handleStatusButton, sendReply, statusButtons, trackReply, untrackReply } from './chatbot/replies';
 
@@ -78,10 +78,10 @@ async function respondTo(message: Message, serverID: string): Promise<void> {
   // get response from LLM, and reply. nothing is sent until the whole reply is ready
   try {
     let replyTo: Message = message;
-    let chunks: string[];
+    let reply: GeneratedReply;
     for (;;) {
       try {
-        ({ chunks } = await generateReply(serverID, { channel, context, message: replyTo, reference: messageReference, onStatus, control: pending?.control }));
+        reply = await generateReply(serverID, { channel, context, message: replyTo, reference: messageReference, onStatus, control: pending?.control });
         if (!pending?.restart.signal.aborted) break;
       } catch (error) {
         if (!pending?.restart.signal.aborted || pending.cancel.signal.aborted) throw error;
@@ -95,7 +95,7 @@ async function respondTo(message: Message, serverID: string): Promise<void> {
     }
     if (pending) pending.sending = true; // too late to start over now, so a new message from its author gets its own reply
     finished = true;
-    const sent = await sendReply(serverID, replyTo, chunks!, pending);
+    const sent = await sendReply(serverID, replyTo, reply!, pending);
     if (!pending?.cancel.signal.aborted) statusMessage?.delete().catch((err) => console.error(err));
     // a Cancel that came too late to stop it keeps the reply's tool results as they are, since the reply is there
     else if (!sent) discardToolResults(pending, 'cancelled');

@@ -1,14 +1,16 @@
-// the chatbot's replies to messages: sending them, and the buttons under them to retry the reply (🔄) or switch between its versions (◀️ ▶️).
+// the chatbot's replies to messages: sending them, and the buttons under them to retry the reply (🔄), continue it from where it ended (⏩),
+// or switch between its versions (◀️ ▶️). continuing adds to the version on screen, rather than making a new one: its last message is edited
+// to show the status under its text, then the continuation, with more messages after it if it doesn't fit.
 // only a channel's latest reply has buttons. once another replaces it, it keeps whichever version was on screen.
 // versions are kept in memory, so the buttons on replies from before a restart stop working.
-// while a reply is being written, its status message has Stop (no more tools, answer now) and Cancel (throw it all away) buttons, and so does a retry.
+// while a reply is being written, its status message has Stop (no more tools, answer now) and Cancel (throw it all away) buttons, and so do a retry and a continuation.
 // in a DM, there's a 🗑️ button on the far right too, which deletes the reply
 import { ActionRowBuilder, ButtonBuilder, ButtonInteraction, ButtonStyle, ChannelType, Message, MessageFlags, PermissionFlagsBits, SendableChannels, Snowflake } from 'discord.js';
 
 import { setToolResultsDiscarded, updateConversationMessageContent } from '../data';
-import { ToolResultDiscard } from '../types/schema';
+import { ConversationToolResultTable, ToolResultDiscard } from '../types/schema';
 import { estimateTokens, safeFetch } from '../utils';
-import { ReplyControl, THINKING_STATUS, chatbotMentions, generateReply, setWriting } from './chatbot';
+import { GeneratedReply, ReplyControl, StopReason, THINKING_STATUS, chatbotMentions, generateReply, setWriting, splitLongMessage } from './chatbot';
 
 // a reply still being written, which its Stop and Cancel buttons can cut short, and its author can add to
 interface PendingReply {
@@ -121,10 +123,16 @@ interface ReplyState {
   shown: string[], // what each of them says now, so only the ones that change are edited
   versions: string[][], // each version's message contents
   versionToolCalls: string[][], // each version's tool results. only the version on screen's count in full, see syncToolResults
+  // for continuing each version with ⏩: the conversation it was last written in, why it ended early if it did, and its tool results as they were
+  versionConversations: string[],
+  versionStopReasons: (StopReason | undefined)[],
+  versionToolResults: ConversationToolResultTable[][],
   current: number, // index of the version on screen
-  busy: boolean, // a retry is generating
-  pending?: PendingReply, // that retry, for its Stop and Cancel buttons
-  status?: string, // what that retry is doing, shown in place of the reply until it's done, like a new reply's status message
+  busy: boolean, // a retry or continuation is generating
+  pending?: PendingReply, // that retry or continuation, for its Stop and Cancel buttons
+  mode?: 'retry' | 'continue', // which one it is
+  // what it's doing, like a new reply's status message: in place of the reply for a retry, or under its last message's text for a continuation, until it's done
+  status?: string,
   rendering: Promise<void>, // the version changes still being edited in, so quick presses take turns instead of mixing versions
 }
 
@@ -165,16 +173,21 @@ function buttonRows(state: ReplyState): ActionRowBuilder<ButtonBuilder>[] {
   if (!isLatest(state)) return [];
 
   const total = state.versions.length;
-  // while a retry is being written, the page is the version on its way, e.g. 3/2, until it's done and becomes 3/3
-  const page = new ButtonBuilder().setCustomId('reply:page').setLabel(state.pending ? `${total + 1}/${total}` : `${state.current + 1}/${total}`)
+  // while a retry is being written, the page is the version on its way, e.g. 3/2, until it's done and becomes 3/3. a continuation stays on its version
+  const retrying = state.pending && state.mode === 'retry';
+  const page = new ButtonBuilder().setCustomId('reply:page').setLabel(retrying ? `${total + 1}/${total}` : `${state.current + 1}/${total}`)
     .setStyle(ButtonStyle.Secondary)
     .setDisabled(true);
-  // 🔄 always sits between the page and ▶️. while a retry is being written, a … takes its place
+  // 🔄 always sits between the page and ▶️, with ⏩ right after it. while a retry or continuation is being written, a … takes their place
   const retryButton = state.pending
     ? new ButtonBuilder().setCustomId('reply:writing').setLabel('…').setStyle(ButtonStyle.Secondary)
       .setDisabled(true)
     : new ButtonBuilder().setCustomId('reply:retry').setEmoji('🔄').setStyle(ButtonStyle.Secondary)
       .setDisabled(state.busy || total >= MAX_VERSIONS);
+  // highlighted when the version on screen ended before the model was done
+  const continueButton = new ButtonBuilder().setCustomId('reply:continue').setEmoji('⏩')
+    .setStyle(state.versionStopReasons[state.current] ? ButtonStyle.Primary : ButtonStyle.Secondary)
+    .setDisabled(state.busy);
 
   const row = new ActionRowBuilder<ButtonBuilder>();
   // a retry being written can be stopped or cancelled like a new reply. the arrows are hidden meanwhile, since they can't be used
@@ -196,31 +209,49 @@ function buttonRows(state: ReplyState): ActionRowBuilder<ButtonBuilder>[] {
         .setDisabled(state.busy || state.current === 0),
       page,
       retryButton,
+      continueButton,
       new ButtonBuilder().setCustomId('reply:next').setEmoji('▶️').setStyle(ButtonStyle.Secondary)
         .setDisabled(state.busy || state.current === total - 1),
     );
   } else {
-    row.addComponents(page, retryButton);
+    row.addComponents(page, retryButton, continueButton);
   }
-  // in a DM, the reply can be deleted, on the far right. reacting 🗑️ still works too, for once the buttons are gone
+  // in a DM, the reply can be deleted, on the far right. reacting 🗑️ still works too, for once the buttons are gone.
+  // a row holds at most 5 buttons, so with the arrows it goes on a row of its own
   if (state.channel.type === ChannelType.DM) {
-    row.addComponents(new ButtonBuilder().setCustomId('reply:delete').setEmoji('🗑️').setStyle(ButtonStyle.Danger)
-      .setDisabled(state.busy));
+    const deleteButton = new ButtonBuilder().setCustomId('reply:delete').setEmoji('🗑️').setStyle(ButtonStyle.Danger)
+      .setDisabled(state.busy);
+    if (row.components.length < 5) row.addComponents(deleteButton);
+    else return [row, new ActionRowBuilder<ButtonBuilder>().addComponents(deleteButton)];
   }
   return [row];
 }
 
 // the version on screen's tool results count in full. every other version's are marked as replaced, so what they only looked up is
-// forgotten, and what they changed is kept with a note. while a retry is being written, none are on screen, so it starts fresh
+// forgotten, and what they changed is kept with a note. while a retry is being written, none are on screen, so it starts fresh.
+// a continuation builds on the version on screen, so its results stay
 function syncToolResults(state: ReplyState): void {
-  state.versionToolCalls.forEach((ids, i) => setToolResultsDiscarded(ids, i === state.current && !state.pending ? undefined : 'replaced'));
+  const keepCurrent = !state.pending || state.mode === 'continue';
+  state.versionToolCalls.forEach((ids, i) => setToolResultsDiscarded(ids, i === state.current && keepCurrent ? undefined : 'replaced'));
 }
 
-// shows the current version, by editing the reply's messages in place. while a retry is being written, its status instead
+// a version's messages with more text added to the end of its last one, as a new paragraph, split into more messages if it no longer fits
+function appendToLast(chunks: string[], text: string): string[] {
+  if (chunks.length === 0) return splitLongMessage(text);
+  return [...chunks.slice(0, -1), ...splitLongMessage(`${chunks[chunks.length - 1]}\n\n${text}`)];
+}
+
+// shows the current version, by editing the reply's messages in place. while a retry is being written, its status instead,
+// and while a continuation is, the version with its status added under the text of its last message
 async function showVersion(state: ReplyState): Promise<void> {
   const showingStatus = state.status !== undefined;
   syncToolResults(state);
-  const chunks = showingStatus ? [state.status!] : state.versions[state.current];
+  const version = state.versions[state.current];
+  let chunks = version;
+  if (showingStatus) chunks = state.mode === 'continue' ? appendToLast(version, state.status!) : [state.status!];
+  // from the message the status is in. the model sees a placeholder for those, and they aren't saved, since they're only for show
+  const statusFrom = state.mode === 'continue' ? version.length - 1 : 0;
+  const isStatus = (i: number) => showingStatus && i >= statusFrom;
 
   // messages this version doesn't need are deleted, rather than left blank
   while (state.messageIDs.length > chunks.length) {
@@ -251,9 +282,9 @@ async function showVersion(state: ReplyState): Promise<void> {
       state.shown[i] = content;
     }
     // while it shows a status, the model sees a placeholder for it instead
-    setWriting(id, showingStatus);
+    setWriting(id, isStatus(i));
     // so the bot remembers the version on screen, if the message was already saved into its conversation. never a status, which is only for show
-    if (!showingStatus) updateConversationMessageContent(id, content, estimateTokens(content));
+    if (!isStatus(i)) updateConversationMessageContent(id, content, estimateTokens(content));
   }
 }
 
@@ -272,7 +303,8 @@ async function refreshButtons(state: ReplyState): Promise<void> {
  * so the previous one loses its buttons, and keeps whichever version was on screen.
  * If it's cancelled partway, what was already sent is deleted, and the previous reply stays the latest
  */
-async function sendReply(serverID: Snowflake, message: Message, chunks: string[], pending?: PendingReply): Promise<boolean> {
+async function sendReply(serverID: Snowflake, message: Message, reply: GeneratedReply, pending?: PendingReply): Promise<boolean> {
+  const { chunks } = reply;
   const cancel = pending?.cancel.signal;
   if (chunks.length === 0 || !message.channel.isSendable() || cancel?.aborted) return false;
 
@@ -286,6 +318,9 @@ async function sendReply(serverID: Snowflake, message: Message, chunks: string[]
     shown: [],
     versions: [chunks],
     versionToolCalls: [pending?.control.toolCallIDs ?? []],
+    versionConversations: [reply.conversation_id],
+    versionStopReasons: [reply.stopReason],
+    versionToolResults: [reply.toolResults],
     current: 0,
     busy: false,
     rendering: Promise.resolve(),
@@ -334,6 +369,7 @@ async function retry(state: ReplyState, interaction: ButtonInteraction): Promise
   const pending = newPendingReply(state.authorID);
   state.busy = true;
   state.pending = pending;
+  state.mode = 'retry';
   // the reply shows what the retry is doing until it's done, like a new reply's status message, with the buttons disabled, and Stop and Cancel
   state.status = THINKING_STATUS;
   await interaction.deferUpdate();
@@ -350,10 +386,13 @@ async function retry(state: ReplyState, interaction: ButtonInteraction): Promise
     const reference = message.reference ? await safeFetch(() => message.fetchReference()) : undefined;
     const context = [...(await state.channel.messages.fetch({ limit: 5, before: message.id })).values()];
 
-    const { chunks } = await generateReply(state.serverID, { channel: state.channel, context, message, reference, onStatus, control: pending.control });
-    if (chunks.length > 0 && !pending.cancel.signal.aborted) {
-      state.versions.push(chunks);
+    const reply = await generateReply(state.serverID, { channel: state.channel, context, message, reference, onStatus, control: pending.control });
+    if (reply.chunks.length > 0 && !pending.cancel.signal.aborted) {
+      state.versions.push(reply.chunks);
       state.versionToolCalls.push(pending.control.toolCallIDs);
+      state.versionConversations.push(reply.conversation_id);
+      state.versionStopReasons.push(reply.stopReason);
+      state.versionToolResults.push(reply.toolResults);
       state.current = state.versions.length - 1;
     } else {
       discardToolResults(pending, pending.cancel.signal.aborted ? 'cancelled' : 'failed'); // nothing to show for it
@@ -371,7 +410,77 @@ async function retry(state: ReplyState, interaction: ButtonInteraction): Promise
   if (state.pending !== pending) return;
   state.busy = false;
   state.pending = undefined;
+  state.mode = undefined;
   state.status = undefined; // shows the new version, or the one from before if it failed
+  await queueShowVersion(state);
+}
+
+/**
+ * ⏩: the model carries on from where the version on screen ended, and what it writes is added to that version, in new messages under it.
+ * It's given the same input as a retry, plus the reply so far as its own turns, and nothing more, along with any digests and summary of its tool results
+ */
+async function continueReply(state: ReplyState, interaction: ButtonInteraction): Promise<void> {
+  const pending = newPendingReply(state.authorID);
+  const version = state.current;
+  state.busy = true;
+  state.pending = pending;
+  state.mode = 'continue';
+  await interaction.deferUpdate();
+  // the reply as it is, copied before its status is edited into it. discord.js updates its cached messages in place as they're edited,
+  // so the model would otherwise be shown the status as part of what it said
+  const replyMessages = (await Promise.all(state.messageIDs.map((id) => safeFetch(() => state.channel.messages.fetch(id)))))
+    .filter((sent): sent is Message => !!sent)
+    .map((sent) => Object.assign(Object.create(Object.getPrototypeOf(sent)), sent) as Message);
+  if (state.pending === pending) {
+    state.status = THINKING_STATUS;
+    queueShowVersion(state);
+  }
+  const onStatus = (status: string) => {
+    if (state.pending !== pending || status === state.status) return;
+    state.status = status;
+    queueShowVersion(state);
+  };
+
+  try {
+    // the same input as a retry, plus the reply itself, so the model sees what it already said
+    const message = await state.channel.messages.fetch(state.userMessageID);
+    const reference = message.reference ? await safeFetch(() => message.fetchReference()) : undefined;
+    const before = [...(await state.channel.messages.fetch({ limit: 5, before: message.id })).values()];
+
+    const reply = await generateReply(state.serverID, {
+      channel: state.channel,
+      context: [...before, ...replyMessages],
+      message,
+      reference,
+      onStatus,
+      control: pending.control,
+      continuation: { conversation_id: state.versionConversations[version], messageIDs: replyMessages.map((sent) => sent.id), toolResults: state.versionToolResults[version] },
+    });
+    if (reply.chunks.length > 0 && !pending.cancel.signal.aborted) {
+      // the first of its messages goes on the end of the reply's last one, and the rest after it, as the model split them
+      state.versions[version] = [...appendToLast(state.versions[version], reply.chunks[0]), ...reply.chunks.slice(1)];
+      state.versionToolCalls[version] = [...state.versionToolCalls[version], ...pending.control.toolCallIDs];
+      state.versionConversations[version] = reply.conversation_id;
+      state.versionStopReasons[version] = reply.stopReason;
+      state.versionToolResults[version] = [...state.versionToolResults[version], ...reply.toolResults];
+      state.current = version;
+    } else {
+      discardToolResults(pending, pending.cancel.signal.aborted ? 'cancelled' : 'failed'); // nothing to show for it
+    }
+  } catch (error: any) {
+    discardToolResults(pending, pending.cancel.signal.aborted ? 'cancelled' : 'failed');
+    // cancelled with its button, which already put the buttons back
+    if (!pending.cancel.signal.aborted) {
+      console.error(error);
+      interaction.followUp({ content: `Couldn't continue: ${error?.message ?? 'unknown error'}`, flags: MessageFlags.Ephemeral }).catch((err) => console.error(err));
+    }
+  }
+
+  if (state.pending !== pending) return;
+  state.busy = false;
+  state.pending = undefined;
+  state.mode = undefined;
+  state.status = undefined; // shows the version with what was added, or as it was if it failed
   await queueShowVersion(state);
 }
 
@@ -392,6 +501,7 @@ async function interruptRetry(state: ReplyState, interaction: ButtonInteraction,
   pending.cancel.abort();
   state.busy = false;
   state.pending = undefined;
+  state.mode = undefined;
   state.status = undefined;
   await queueShowVersion(state);
 }
@@ -459,7 +569,9 @@ async function handleReplyButton(interaction: ButtonInteraction): Promise<void> 
       return;
     }
     await retry(state, interaction);
+    return;
   }
+  if (action === 'continue') await continueReply(state, interaction);
 }
 
 export { PendingReply, sendReply, forgetReply, restartReply, nextAttempt, handleReplyButton, statusButtons, trackReply, untrackReply, discardToolResults, handleStatusButton };
