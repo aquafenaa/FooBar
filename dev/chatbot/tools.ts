@@ -10,7 +10,7 @@ import { chatbotMentions, formatReactions, formatResponse, resolveRefs } from '.
 import { MAIN_SOURCE, findMemory, getMemories, isAttached } from './context';
 import { MAX_BOT_HEARTBEATS, removeHeartbeat, scheduleHeartbeat } from './heartbeat';
 import { MAX_TIMEOUT, isSandboxEnabled, sandboxExec } from './sandbox';
-import { captionImage, fetchImage } from './vision';
+import { captionImage, fetchImage, fetchImageBytes, imageType } from './vision';
 import { FilePart, MAX_FILE_BYTES, MAX_FILE_WORDS, downloadFile, fetchFilePart, formatSize } from './files';
 import { fromSummarySource, getSummaries } from './conversation';
 import { fetchServerChannel } from './dm';
@@ -152,6 +152,73 @@ const changeNickname = tool({
         result: 'failure',
         message: error?.toString() ?? 'unknown',
       };
+    }
+  },
+});
+
+const MAX_AVATAR_BYTES = 10 * 1024 * 1024; // 10MB, the most discord takes
+
+// an image in the sandbox, as it is. read as base64, since command output is text. throws if it can't be read
+async function readWorkspaceImage(path: string): Promise<Buffer> {
+  // one byte over the limit is read, so a file that's too big can be told apart from one that's exactly the limit
+  const { exit_code, stdout, stderr } = await sandboxExec('set -o pipefail; head -c "$MAX" -- "$FILE" | base64 -w0', {
+    env: { FILE: path, MAX: String(MAX_AVATAR_BYTES + 1) },
+    timeout: 30,
+    maxOutput: Math.ceil((MAX_AVATAR_BYTES + 1) / 3) * 4 + 100,
+  });
+  if (exit_code !== 0) throw new Error(stderr.trim().replace(/^head: /, '') || `reading it failed with code ${exit_code}`);
+  return Buffer.from(stdout, 'base64');
+}
+
+const setAvatar = tool({
+  description: 'Change your own avatar (profile picture) in the current server, to an image at a URL or in your workspace. '
+    + `PNG, JPEG, GIF, or WebP, up to ${MAX_AVATAR_BYTES / (1024 * 1024)}MB. It's cropped to a circle, so a square image looks best. Set reset to go back to your main avatar. `
+    + 'In a DM with your owner, leave out server to change your main avatar instead, which shows everywhere you don\'t have one for the server. Discord only lets that change about twice an hour.',
+  inputExamples: [
+    { input: { url: 'https://example.com/images/cat.png' } },
+    { input: { path: 'art/avatar.png' } },
+    { input: { reset: true } },
+  ],
+  inputSchema: zod.object({
+    url: zod.string().optional().describe('Full URL of the image, including https://. Give this, path, or reset'),
+    path: zod.string().optional().describe('Path of the image in your workspace, relative to /workspace. Give this, url, or reset'),
+    reset: zod.boolean().optional().describe('Remove the avatar instead: in a server, back to your main one, and your main one back to Discord\'s default'),
+    server: SERVER_FIELD.describe('Only in a DM with your owner: which server to change it in, by its id or name. Leave out to change your main avatar'),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { url?: string, path?: string, reset?: boolean, server?: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message: string }> => {
+    const url = input.url?.trim();
+    const path = input.path?.trim();
+    if (input.reset && (url || path)) return { result: 'failure', message: 'Give an image or reset, not both.' };
+    if (!input.reset && !url === !path) return { result: 'failure', message: url ? 'Give either a url or a path, not both.' : 'Give the url or path of the image, or set reset.' };
+    if (path && !(isSandboxEnabled() && (isAttached(context.server_id) || context.dm))) {
+      return { result: 'failure', message: isSandboxEnabled() ? DETACHED_MESSAGE : 'There\'s no workspace, so the image has to be a URL.' };
+    }
+
+    try {
+      // the main avatar shows in every server, so only the bot's owner can have it changed. otherwise the server comes from the bot, like change_nickname
+      const main = context.dm && !input.server?.trim();
+      const guild = main ? undefined : await resolveGuild(context, input.server);
+      if (typeof guild === 'string') return { result: 'failure', message: guild };
+
+      let avatar: string | null = null;
+      if (!input.reset) {
+        const data = url ? await fetchImageBytes(url, MAX_AVATAR_BYTES) : await readWorkspaceImage(path!);
+        if (data.length > MAX_AVATAR_BYTES) return { result: 'failure', message: `The image is over ${MAX_AVATAR_BYTES / (1024 * 1024)}MB.` };
+        const type = imageType(data);
+        if (!type) return { result: 'failure', message: 'That isn\'t a PNG, JPEG, GIF, or WebP image.' };
+        avatar = `data:${type};base64,${data.toString('base64')}`;
+      }
+
+      if (!guild) {
+        await discordClient.user!.setAvatar(avatar);
+        return { result: 'success', message: avatar ? 'Changed your main avatar.' : 'Removed your main avatar, so you have Discord\'s default one.' };
+      }
+      await guild.members.editMe({ avatar });
+      return { result: 'success', message: avatar ? `Changed your avatar in ${guild.name}.` : `Reset your avatar in ${guild.name} to your main one.` };
+    } catch (error: any) {
+      if (error?.name === 'TimeoutError') return { result: 'failure', message: 'Fetching the image timed out.' };
+      return { result: 'failure', message: `Couldn't change your avatar: ${error?.message ?? error}` };
     }
   },
 });
@@ -3441,4 +3508,4 @@ const addMcpTool = tool({
 });
 
 export { LocalTool };
-export default { addMcpTool, reactToMessage, changeNickname, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, readFile, writeFile, editFile };
+export default { addMcpTool, reactToMessage, changeNickname, setAvatar, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, readFile, writeFile, editFile };

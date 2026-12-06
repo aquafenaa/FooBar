@@ -23,14 +23,14 @@ const CAPTION_TIMEOUT = 30_000; // 30 seconds
 class UnviewableImageError extends Error {}
 
 // the response body, stopping as soon as it's too big, so a huge file is never downloaded in full
-async function readImage(response: Response): Promise<Buffer> {
-  if (Number(response.headers.get('content-length')) > MAX_IMAGE_BYTES) throw new UnviewableImageError('too large to view');
+async function readImage(response: Response, maxBytes = MAX_IMAGE_BYTES): Promise<Buffer> {
+  if (Number(response.headers.get('content-length')) > maxBytes) throw new UnviewableImageError('too large to view');
 
   const chunks: Uint8Array[] = [];
   let length = 0;
   for await (const chunk of response.body ?? []) { // throwing mid-loop cancels the rest of the download
     length += chunk.length;
-    if (length > MAX_IMAGE_BYTES) throw new UnviewableImageError('too large to view');
+    if (length > maxBytes) throw new UnviewableImageError('too large to view');
     chunks.push(chunk);
   }
 
@@ -149,4 +149,27 @@ async function withImages(content: string): Promise<{ text: string, images: stri
   return { text, images };
 }
 
-export { captionImage, fetchImage, withCaptions, withImagePlaceholders, withImages };
+/**
+ * The image at a url as it is, up to maxBytes, for set_avatar, which checks what it is with imageType.
+ * Throws if it can't be downloaded, or is too big
+ */
+async function fetchImageBytes(url: string, maxBytes: number): Promise<Buffer> {
+  const response = await fetch(url, { headers: { 'User-Agent': 'FooBar Discord bot' }, signal: AbortSignal.timeout(15_000) });
+  if (!response.ok) throw new Error(`Image fetch responded with status ${response.status}`);
+  try {
+    return await readImage(response, maxBytes);
+  } catch (error) {
+    throw error instanceof UnviewableImageError ? new Error(`it's over ${maxBytes / (1024 * 1024)}MB`) : error;
+  }
+}
+
+// an image's type by what it starts with, since a url's content type or a file's name can be wrong. undefined if it isn't one of SUPPORTED_TYPES
+function imageType(data: Buffer): string | undefined {
+  if (data.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (data.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
+  if (data.subarray(0, 4).toString('latin1') === 'GIF8') return 'image/gif';
+  if (data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP') return 'image/webp';
+  return undefined;
+}
+
+export { captionImage, fetchImage, fetchImageBytes, imageType, withCaptions, withImagePlaceholders, withImages };

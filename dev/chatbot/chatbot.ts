@@ -595,7 +595,7 @@ const TOOL_GROUPS: { list: 'discord' | 'other', key: string, label: string, desc
   { list: 'discord', key: 'channels', label: 'Channels & messages', description: 'Read and search channels, send and delete its own messages, send embeds, create threads', tools: ['fetch_channel', 'search_channel', 'fetch_embed', 'send_message', 'delete_message', 'create_embed', 'create_thread'] },
   { list: 'discord', key: 'users', label: 'Users', description: 'Look up members and roles of the server', tools: ['search_users', 'list_users', 'view_user', 'view_role'] },
   { list: 'discord', key: 'roles', label: 'Roles', description: 'Create, edit, give, remove, and delete roles, for people who could themselves', tools: ['edit_role', 'manage_role', 'delete_role'] },
-  { list: 'discord', key: 'reactions', label: 'Reactions & nickname', description: 'React to messages, change its own nickname', tools: ['react_to_message', 'change_nickname'] },
+  { list: 'discord', key: 'reactions', label: 'Reactions, nickname & avatar', description: 'React to messages, change its own nickname and avatar', tools: ['react_to_message', 'change_nickname', 'set_avatar'] },
   { list: 'discord', key: 'memories', label: 'Memories & summaries', description: 'Save and read memories, search past conversations', tools: ['create_memory', 'edit_memory', 'list_memories', 'search_memories', 'view_memory', 'remove_memory', 'search_summaries'] },
   { list: 'discord', key: 'reminders', label: 'Reminders', description: 'Create and manage reminders', tools: ['create_reminder', 'edit_reminder', 'list_reminders', 'view_reminder', 'remove_reminder'] },
   { list: 'discord', key: 'heartbeats', label: 'Heartbeats', description: 'Schedule prompts for itself to run later', tools: ['list_heartbeats', 'create_heartbeat', 'edit_heartbeat', 'delete_heartbeat'] },
@@ -616,6 +616,7 @@ function getLocalTools(): Record<string, LocalTool> {
   return {
     react_to_message: localTools.reactToMessage,
     change_nickname: localTools.changeNickname,
+    set_avatar: localTools.setAvatar,
 
     create_reminder: localTools.createReminder,
     edit_reminder: localTools.editReminder,
@@ -800,6 +801,7 @@ function describeToolCall(name: string, input: any): [string, string] {
     case 'create_thread': return ['created thread', quote(input.name)];
     case 'react_to_message': return ['reacted', clip(input.emoji, 8)];
     case 'change_nickname': return ['changed nickname to', quote(input.nickname) || 'default'];
+    case 'set_avatar': return [input.reset ? 'reset its avatar' : 'changed its avatar', ''];
     case 'create_reminder': return ['created reminder', quote(input.reminder_name)];
     case 'edit_reminder': return ['edited reminder', quote(input.reminder_name)];
     case 'view_reminder': return ['checked reminder', quote(input.reminder_name)];
@@ -1098,6 +1100,7 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     } as ModelTool]),
     toModelTool('react_to_message', localTools.reactToMessage),
     toModelTool('change_nickname', localTools.changeNickname),
+    toModelTool('set_avatar', localTools.setAvatar),
     toModelTool('create_reminder', localTools.createReminder),
     toModelTool('edit_reminder', localTools.editReminder),
     toModelTool('list_reminders', localTools.listReminders),
