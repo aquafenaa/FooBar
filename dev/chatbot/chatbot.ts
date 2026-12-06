@@ -9,7 +9,7 @@ import { estimateTokens, millisToCronSchedule, safeFetch, splitPoint, trackFence
 import { discordClient, openRouter } from '..';
 import { MAX_EMBED_LENGTH, PromptToolResult, compactToolResults, endConversation, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
 import localTools, { LocalTool } from './tools';
-import { getVisibleMemories, isAttached } from './context';
+import { getMemories, isAttached } from './context';
 import { AUTO_EFFORT, judgeEffort } from './effort';
 import { DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_TEMPERATURE, getSupportedEfforts, reasoningFor, supportsFiles, supportsImages, supportsTemperature, supportsTools, temperatureFor } from './models';
 import { isSandboxEnabled, readNotes } from './sandbox';
@@ -596,7 +596,7 @@ const TOOL_GROUPS: { list: 'discord' | 'other', key: string, label: string, desc
   { list: 'discord', key: 'users', label: 'Users', description: 'Look up members and roles of the server', tools: ['search_users', 'list_users', 'view_user', 'view_role'] },
   { list: 'discord', key: 'roles', label: 'Roles', description: 'Create, edit, give, remove, and delete roles, for people who could themselves', tools: ['edit_role', 'manage_role', 'delete_role'] },
   { list: 'discord', key: 'reactions', label: 'Reactions & nickname', description: 'React to messages, change its own nickname', tools: ['react_to_message', 'change_nickname'] },
-  { list: 'discord', key: 'memories', label: 'Memories & summaries', description: 'Save and read memories, search past conversations', tools: ['create_memory', 'edit_memory', 'list_memories', 'view_memory', 'remove_memory', 'search_summaries'] },
+  { list: 'discord', key: 'memories', label: 'Memories & summaries', description: 'Save and read memories, search past conversations', tools: ['create_memory', 'edit_memory', 'list_memories', 'search_memories', 'view_memory', 'remove_memory', 'search_summaries'] },
   { list: 'discord', key: 'reminders', label: 'Reminders', description: 'Create and manage reminders', tools: ['create_reminder', 'edit_reminder', 'list_reminders', 'view_reminder', 'remove_reminder'] },
   { list: 'discord', key: 'heartbeats', label: 'Heartbeats', description: 'Schedule prompts for itself to run later', tools: ['list_heartbeats', 'create_heartbeat', 'edit_heartbeat', 'delete_heartbeat'] },
   { list: 'discord', key: 'counters', label: 'Counters', description: 'Change the server\'s counters', tools: ['list_counters', 'counter'] },
@@ -645,6 +645,7 @@ function getLocalTools(): Record<string, LocalTool> {
     create_memory: localTools.createMemory,
     edit_memory: localTools.editMemory,
     list_memories: localTools.listMemories,
+    search_memories: localTools.searchMemories,
     view_memory: localTools.viewMemory,
     remove_memory: localTools.removeMemory,
     search_summaries: localTools.searchSummaries,
@@ -693,6 +694,7 @@ function isDirtyCall(name: string, input: any): boolean {
     case 'list_reminders':
     case 'view_reminder':
     case 'list_memories':
+    case 'search_memories':
     case 'view_memory':
     case 'list_counters':
     case 'list_heartbeats':
@@ -808,6 +810,7 @@ function describeToolCall(name: string, input: any): [string, string] {
     case 'view_memory': return ['read memory', quote(input.name)];
     case 'remove_memory': return ['forgot memory', quote(input.name)];
     case 'list_memories': return ['listed memories', ''];
+    case 'search_memories': return ['searched memories for', quote(input.query)];
     case 'search_summaries': return ['searched summaries for', quote(input.query)];
     case 'list_counters': return ['listed counters', ''];
     case 'list_heartbeats': return ['listed heartbeats', ''];
@@ -1031,7 +1034,7 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   // the date only, not the time. where it was said, so the bot can tell a message from another server or channel
   const relevantMessageStr = relevantMessages.map((msg) => `<msg date="${formatDate(msg.timestamp)}"${msg.role === 'assistant' ? ' you="true"' : ''} user_id="${msg.author_id}" nick="${msg.author_name}"`
     + `${msg.server_id && msg.server_id !== serverID ? ` server_id="${msg.server_id}"` : ''}${msg.channel_id ? ` channel_id="${msg.channel_id}"` : ''}>${msg.message_content}</msg>`).join('\n');
-  const memories = getVisibleMemories(serverID);
+  const memories = getMemories(serverID);
   const workspaceNotes = useSandbox ? await readNotes() : '';
   // given to every tool by the bot, never by the model
   const replyContext = {
@@ -1121,6 +1124,7 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     toModelTool('create_memory', localTools.createMemory),
     toModelTool('edit_memory', localTools.editMemory),
     toModelTool('list_memories', localTools.listMemories),
+    toModelTool('search_memories', localTools.searchMemories),
     toModelTool('view_memory', localTools.viewMemory),
     toModelTool('remove_memory', localTools.removeMemory),
     toModelTool('search_summaries', localTools.searchSummaries),

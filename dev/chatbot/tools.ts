@@ -7,12 +7,12 @@ import { addReminder, deleteCounter, deleteMemory, deleteReminder, getCounter, g
 import { HeartbeatTable, MemoryTable, ReminderTable } from '../types/schema';
 import { estimateTokens, safeFetch, sendReminder } from '../utils';
 import { chatbotMentions, formatReactions, formatResponse, resolveRefs } from './chatbot';
-import { MAIN_SOURCE, findMemory, getVisibleMemories, isAttached } from './context';
+import { MAIN_SOURCE, findMemory, getMemories, isAttached } from './context';
 import { MAX_BOT_HEARTBEATS, removeHeartbeat, scheduleHeartbeat } from './heartbeat';
 import { MAX_TIMEOUT, isSandboxEnabled, sandboxExec } from './sandbox';
 import { captionImage, fetchImage } from './vision';
 import { FilePart, MAX_FILE_WORDS, viewFile } from './files';
-import { fromSummarySource, getVisibleSummaries } from './conversation';
+import { fromSummarySource, getSummaries } from './conversation';
 import { fetchServerChannel } from './dm';
 import { MAX_MCP_SERVERS, saveMcpServer } from './mcp';
 
@@ -427,7 +427,7 @@ const listMemories = tool({
   inputSchema: zod.object({}),
   contextSchema: replyContextSchema,
   execute: async (_input: Record<string, never>, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', memories?: MemoryTable[], message: string }> => {
-    const memories = getVisibleMemories(context.server_id);
+    const memories = getMemories(context.server_id);
     if (memories.length === 0) {
       return {
         result: 'success',
@@ -439,6 +439,54 @@ const listMemories = tool({
       result: 'success',
       memories,
       message: 'Successfully retrieved memories.',
+    };
+  },
+});
+const MAX_MEMORY_RESULTS = 20;
+const MAX_MEMORY_RESULT_LENGTH = 1500; // characters of each memory given back, so a few long ones can't fill the prompt
+
+const searchMemories = tool({
+  description: 'Search your memories for ones containing every word of a query (in any order, not case-sensitive), in the name or the content. '
+    + 'Ones matching by name come first. Use it to find what you saved about something without listing every memory. '
+    + `Up to ${MAX_MEMORY_RESULTS} at once, along with how many matched in all. Long ones are cut short, so use view_memory to read all of one.`,
+  inputExamples: [
+    { input: { query: 'birthday' } },
+    { input: { query: 'Sam lemon cake', limit: 5 } },
+  ],
+  inputSchema: zod.object({
+    query: zod.string().describe('Words the memory must all contain, in its name or content'),
+    limit: zod.number().int().optional().describe(`How many memories, from 1 to ${MAX_MEMORY_RESULTS}. Defaults to 10`),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { query: string, limit?: number }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', memories?: { name: string, content: string, truncated?: boolean }[], total?: number, message: string }> => {
+    const words = input.query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return { result: 'failure', message: 'Give some words to search for.' };
+
+    // the same memories list_memories gives, so searching never reaches anything new
+    const matches = getMemories(context.server_id)
+      .map((memory) => {
+        const name = memory.name.toLowerCase();
+        const text = `${name}\n${memory.content.toLowerCase()}`;
+        return { memory, matches: words.every((word) => text.includes(word)), byName: words.every((word) => name.includes(word)) };
+      })
+      .filter((entry) => entry.matches)
+      .sort((a, b) => Number(b.byName) - Number(a.byName) || a.memory.name.localeCompare(b.memory.name))
+      .map((entry) => entry.memory);
+
+    const limit = Math.min(Math.max(input.limit ?? 10, 1), MAX_MEMORY_RESULTS);
+    const memories = matches.slice(0, limit).map((memory) => ({
+      name: memory.name,
+      content: memory.content.substring(0, MAX_MEMORY_RESULT_LENGTH),
+      truncated: memory.content.length > MAX_MEMORY_RESULT_LENGTH || undefined,
+    }));
+
+    return {
+      result: 'success',
+      memories,
+      total: matches.length,
+      message: matches.length === 0
+        ? `No memories contain all of "${input.query}".`
+        : `Found ${matches.length} ${matches.length === 1 ? 'memory' : 'memories'}${matches.length > memories.length ? `, showing the first ${memories.length}` : ''}.`,
     };
   },
 });
@@ -553,7 +601,7 @@ const searchSummaries = tool({
     if (words.length === 0) return { result: 'failure', message: 'Give some words to search for.' };
 
     // the same summaries it can be given on its own, so searching never reaches anything new. not this conversation's own, which it's in
-    const matches = getVisibleSummaries(context.server_id)
+    const matches = getSummaries(context.server_id)
       .filter((summary) => summary.conversation_id !== context.conversation_id)
       .filter((summary) => {
         const text = summary.summary.toLowerCase();
@@ -3291,4 +3339,4 @@ const addMcpTool = tool({
 });
 
 export { LocalTool };
-export default { addMcpTool, reactToMessage, changeNickname, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, viewMemory, editMemory, removeMemory, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, viewFile: viewFileTool, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, writeFile, editFile };
+export default { addMcpTool, reactToMessage, changeNickname, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, viewFile: viewFileTool, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, writeFile, editFile };

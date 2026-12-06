@@ -34,7 +34,7 @@ import { removeHeartbeat, scheduleHeartbeat, triggerHeartbeat } from './chatbot/
 import { TOOL_GROUPS, getEmbedding, toolDefaults } from './chatbot/chatbot';
 import { DEFAULT_PROMPT_NAMES, MAX_PROMPTS, SYSTEM_PROMPT_NAME, createDefaultPrompts, getBaseSystemPrompt, invalidPromptName, promptContent, resetPrompt } from './chatbot/prompts';
 import { SOURCE_SEPARATOR, endConversation, fromSummarySource } from './chatbot/conversation';
-import { MAIN_SOURCE, findMemory, getVisibleMemories, isAttached } from './chatbot/context';
+import { MAIN_SOURCE, findMemory, getMemories, isAttached } from './chatbot/context';
 import { fetchServerChannel, isDMServer } from './chatbot/dm';
 import { MAX_MCP_SERVERS, listMcpToolNames, mcpGroupKey, removeMcpServer, saveMcpServer } from './chatbot/mcp';
 import { AUTO_EFFORT } from './chatbot/effort';
@@ -647,8 +647,12 @@ const ChatbotCommand: ConfigCommand = {
     if (subcommandGroup === 'memories') {
       const name = interaction.options.getString('name');
 
-      // attached servers also see the memories shared between servers. their own come first, when names clash
-      const scopeLabel = (source_id: string) => (source_id === MAIN_SOURCE ? 'shared' : 'this server');
+      // attached servers have every memory: the shared ones, and every attached server's own from before new ones all went to main.
+      // their own come first when names clash. see getMemories
+      const scopeLabel = (source_id: string) => {
+        if (source_id === MAIN_SOURCE) return 'shared';
+        return source_id === serverID ? 'this server' : 'another server';
+      };
 
       if (subcommand === 'view') {
         if (name) {
@@ -664,9 +668,9 @@ const ChatbotCommand: ConfigCommand = {
           return;
         }
 
-        const memories = getVisibleMemories(serverID);
+        const memories = getMemories(serverID);
         if (memories.length === 0) {
-          interaction.reply({ content: 'There are no memories in this server!', flags: MessageFlags.Ephemeral });
+          interaction.reply({ content: 'There are no memories yet!', flags: MessageFlags.Ephemeral });
           return;
         }
 
@@ -692,8 +696,6 @@ const ChatbotCommand: ConfigCommand = {
       }
       if (subcommand === 'set') {
         const existingMemory = findMemory(serverID, name!);
-        // where a memory lives is picked when it's made, and only attached servers can share
-        const canShare = !existingMemory && isAttached(serverID);
 
         const memoryModal = new ModalBuilder().setTitle(`${existingMemory ? 'Edit' : 'Create'} Memory`);
         const note = overflowNote(existingMemory?.content, 'memory');
@@ -711,14 +713,12 @@ const ChatbotCommand: ConfigCommand = {
             description: 'What the chatbot remembers. It can look this up in any conversation',
           }),
         );
-        if (canShare) memoryModal.addLabelComponents(checkboxField('shared', 'Share with other servers', 'Every attached server can see it. Can\'t be changed later'));
 
         const submit = await askModal(interaction, memoryModal);
         if (!submit) return;
 
         const newName = submit.fields.getTextInputValue('name').trim();
         const content = submit.fields.getTextInputValue('content');
-        const shared = canShare && submit.fields.getCheckbox('shared');
 
         // a rename can't take another memory's name. a change of casing is fine, since names aren't case-sensitive
         const clash = findMemory(serverID, newName);
@@ -728,8 +728,9 @@ const ChatbotCommand: ConfigCommand = {
           return;
         }
 
-        // an existing memory stays where it is. the old row goes first, so a casing-only rename isn't deleted along with it
-        const sourceID = existingMemory?.source_id ?? (shared ? MAIN_SOURCE : serverID);
+        // an existing memory stays where it is. a new one is shared, unless this server is detached.
+        // the old row goes first, so a casing-only rename isn't deleted along with it
+        const sourceID = existingMemory?.source_id ?? (isAttached(serverID) ? MAIN_SOURCE : serverID);
         if (existingMemory && existingMemory.name !== newName) deleteMemory(existingMemory.source_id, existingMemory.name);
         upsertMemory({ source_id: sourceID, name: newName, content });
 
@@ -1030,7 +1031,7 @@ const ChatbotCommand: ConfigCommand = {
     }
 
     if (interaction.options.getSubcommandGroup() === 'memories') {
-      const filtered = getVisibleMemories(serverID)
+      const filtered = getMemories(serverID)
         .filter((m) => m.name.toLowerCase().includes(focusedValue))
         .slice(0, 25);
 

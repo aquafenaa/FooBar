@@ -2,11 +2,11 @@ import cron from 'node-cron';
 
 import { openRouter } from '..';
 import { reasoningFor, responseText } from './models';
-import { clearConversationToolResults, setSummaryAttempts, setSummarizedAt, setToolResultDigests, getAttachedServers, getConversation, getConversationMessages, getConversationToolResults, getConversationSummary, getLatestConversationSummaries, getSimilarConversationMessages, getSimilarConversationSummaries, getVisibleConversationSummaries, setConversationMessageEmbeddings, upsertConversation, upsertConversationSummary } from '../data';
+import { clearConversationToolResults, setSummaryAttempts, setSummarizedAt, setToolResultDigests, getConversation, getConversationMessages, getConversationToolResults, getConversationSummary, getLatestConversationSummaries, getSimilarConversationMessages, getSimilarConversationSummaries, getConversationSummariesBySources, setConversationMessageEmbeddings, upsertConversation, upsertConversationSummary } from '../data';
 import { getEmbedding, getEmbeddings } from './chatbot';
 import { ConversationMessageTable, ConversationSummaryTable, ConversationTable, ConversationToolResultTable, SimilarMessage, ToolResultDiscard } from '../types/schema';
 import { estimateTokens, millisToCronSchedule } from '../utils';
-import { MAIN_SOURCE, isAttached } from './context';
+import { MAIN_SOURCE, getContextSources } from './context';
 
 const SUMMARY_MODEL = 'deepseek/deepseek-v4.1-flash'; // also writes tool result digests
 const MAX_SUMMARY_ATTEMPTS = 3; // per conversation, counting across restarts. past this, it's never tried again
@@ -64,20 +64,12 @@ function fromSummarySource(summarySource: string): { shared: boolean, source_id:
 }
 
 /**
- * The sources whose summaries and messages a server's chatbot can be shown: every attached server's (DMs included) if it's attached,
- * or only its own if it's detached, so a detached server's chatbot is contained both ways
- */
-function getVisibleSources(sourceID: string): string[] {
-  return isAttached(sourceID) ? getAttachedServers() : [sourceID];
-}
-
-/**
- * Every summary a server's chatbot can be shown: every one from its visible sources, local and shared, in chronological order.
+ * Every summary in a server's chatbot's context (see getContextSources), local and shared, in chronological order.
  * One copy per conversation, the local one when there are both (shared ones were made while sharing was opt-in).
  * Used for the summaries it can search for. The ones it's given come from getRelevantSummaries
  */
-function getVisibleSummaries(sourceID: string): ConversationSummaryTable[] {
-  return getVisibleConversationSummaries(getVisibleSources(sourceID));
+function getSummaries(sourceID: string): ConversationSummaryTable[] {
+  return getConversationSummariesBySources(getContextSources(sourceID));
 }
 
 // what a discarded dirty result is shown with, since what it did still happened even though its reply isn't the one on screen
@@ -329,10 +321,10 @@ async function summarizeConversation(conversation_id: string): Promise<string | 
 }
 
 /**
- * The summaries given with every reply: the n most recent visible ones from anywhere, up to maxLatestTokens,
+ * The summaries given with every reply: the n most recent ones from anywhere in its context, up to maxLatestTokens,
  * plus up to k others at least p similar to the prompt. The latest don't count towards k.
  *
- * Visible means every attached server's, or only this server's when it's detached. See getVisibleSources.
+ * Its context is every attached server, or only this server when it's detached. See getContextSources.
  * When a conversation has both a local and a shared summary, the local one is used.
  * Results are in chronological order, and never include the conversation's own summary.
  * Without an embedding (e.g. the embedding call failed), only the latest are given
@@ -340,7 +332,7 @@ async function summarizeConversation(conversation_id: string): Promise<string | 
 function getRelevantSummaries(conversation: ConversationTable, promptEmbedding: number[] | undefined, k = 8, p = 0.3, n = 10, maxLatestTokens = 20_000): ConversationSummaryTable[] {
   if (!conversation.source_id) return []; // without a source, there's no way to know which summaries are safe to share
 
-  const sources = getVisibleSources(conversation.source_id);
+  const sources = getContextSources(conversation.source_id);
 
   // always given, regardless of similarity, so the bot remembers what recently happened. newest first, until either limit is reached
   const latestSummaries: ConversationSummaryTable[] = [];
@@ -361,18 +353,18 @@ function getRelevantSummaries(conversation: ConversationTable, promptEmbedding: 
 
 /**
  * Past messages to show as references, picked by similarity to the prompt:
- * 1. sqlite finds every visible message at least `min` similar, outside this conversation, and keeps the `top` fraction of them
+ * 1. sqlite finds every message in its context at least `min` similar, outside this conversation, and keeps the `top` fraction of them
  * 2. their similarities are softmaxed (at `temperature`) into the chance of each being picked
  * 3. up to k are drawn by those chances, without replacement
  * 4. they're added in the order drawn, skipping any that would take the total past maxTokens
  *
  * Drawing, rather than always taking the most similar, lets near-ties take turns instead of the same few always winning.
- * Visible is the same as for summaries. Results are in chronological order
+ * The context is the same as for summaries. Results are in chronological order
  */
 function getRelevantMessages(conversation: ConversationTable, promptEmbedding: number[] | undefined, k = 10, min = 0.4, top = 0.2, temperature = 0.1, maxTokens = 5_000): SimilarMessage[] {
   if (!conversation.source_id || !promptEmbedding) return [];
 
-  const candidates = getSimilarConversationMessages(promptEmbedding, getVisibleSources(conversation.source_id), conversation.conversation_id, min, top);
+  const candidates = getSimilarConversationMessages(promptEmbedding, getContextSources(conversation.source_id), conversation.conversation_id, min, top);
   if (candidates.length === 0) return [];
 
   // softmax, shifted by the highest similarity so exp() can't overflow
@@ -440,4 +432,4 @@ function toBlob(vector: number[] | undefined) {
   return Buffer.from(f32.buffer, f32.byteOffset, f32.byteLength);
 }
 
-export { MAX_EMBED_LENGTH, PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getVisibleSources, getVisibleSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob };
+export { MAX_EMBED_LENGTH, PromptToolResult, summarizeConversation, endConversation, getRelevantSummaries, getRelevantMessages, getSummaries, getVisibleToolResults, splitToolResults, toolResultText, getToolResultTokenCount, compactToolResults, scheduleExpireTask, SOURCE_SEPARATOR, toSummarySource, fromSummarySource, toBlob };

@@ -1,6 +1,6 @@
 import { Snowflake } from 'discord.js';
 
-import { getChatbot, getMemoriesBySource, getMemory } from '../data';
+import { getAttachedServers, getChatbot, getMemoriesBySource } from '../data';
 import { MemoryTable } from '../types/schema';
 
 // source_id of the context shared between every attached server, making up the bot's "one personality"
@@ -12,17 +12,34 @@ function isAttached(server_id: Snowflake): boolean {
   return !!chatbot && !chatbot.detached;
 }
 
-// the server's own memories, plus the main ones if it's attached. own memories win when names clash
-function getVisibleMemories(server_id: Snowflake): MemoryTable[] {
-  const ownMemories = getMemoriesBySource(server_id);
-  if (!isAttached(server_id)) return ownMemories;
-
-  const ownNames = new Set(ownMemories.map((memory) => memory.name.toLowerCase())); // names aren't case-sensitive
-  const mainMemories = getMemoriesBySource(MAIN_SOURCE).filter((memory) => !ownNames.has(memory.name.toLowerCase()));
-  return [...ownMemories, ...mainMemories];
+/**
+ * The servers whose summaries, messages and memories make up a server's chatbot's context: every attached server (DMs included),
+ * since the bot is one personality across all of them. A detached server only has its own, and the others don't have its
+ */
+function getContextSources(server_id: Snowflake): Snowflake[] {
+  return isAttached(server_id) ? getAttachedServers() : [server_id];
 }
+
+/**
+ * Every memory the server's chatbot has. Attached, that's the main ones plus every attached server's own
+ * (saved before new memories all went to main). Detached, only its own.
+ * One per name, since names aren't case-sensitive: the server's own first, then main, then the other servers'
+ */
+function getMemories(server_id: Snowflake): MemoryTable[] {
+  if (!isAttached(server_id)) return getMemoriesBySource(server_id);
+
+  const others = getContextSources(server_id).filter((source) => source !== server_id);
+  const byName = new Map<string, MemoryTable>();
+  [server_id, MAIN_SOURCE, ...others].flatMap((source) => getMemoriesBySource(source)).forEach((memory) => {
+    const key = memory.name.toLowerCase();
+    if (!byName.has(key)) byName.set(key, memory);
+  });
+  return [...byName.values()];
+}
+// the memory with this name (not case-sensitive), picked the same way as getMemories
 function findMemory(server_id: Snowflake, name: string): MemoryTable | undefined {
-  return getMemory(server_id, name) ?? (isAttached(server_id) ? getMemory(MAIN_SOURCE, name) : undefined);
+  const key = name.toLowerCase();
+  return getMemories(server_id).find((memory) => memory.name.toLowerCase() === key);
 }
 
-export { MAIN_SOURCE, isAttached, getVisibleMemories, findMemory };
+export { MAIN_SOURCE, isAttached, getContextSources, getMemories, findMemory };
