@@ -221,6 +221,14 @@ const setAvatar = tool({
   },
 });
 
+const REMINDER_CONTENT_DESCRIPTION = 'Content of the reminder to send. Refs like [@2], [#3] and [&1] work the same as in your replies';
+
+// refs only mean something in the conversation they're from, which has usually ended by the time a reminder is sent,
+// so they're turned into mentions now, and saved that way
+function resolveReminderRefs(context: ReplyContext | undefined, content: string): string {
+  return context ? resolveRefs(context.conversation_id, content) : content;
+}
+
 const createReminder = tool({
   description: 'Creates a reminder message that will be sent at the given time',
   inputSchema: zod.object({
@@ -230,8 +238,9 @@ const createReminder = tool({
 
     cron_schedule: zod.string().describe('Cron schedule the reminder should be sent at. Hour is 0-23'),
     repeats: zod.boolean().describe('Whether to repeat the schedule (true), or just delete it after a single use (false)'),
-    message_content: zod.string().describe('Content of the reminder to send'),
+    message_content: zod.string().describe(REMINDER_CONTENT_DESCRIPTION),
   }),
+  contextSchema: replyContextSchema,
   inputExamples: [
     {
       input: {
@@ -240,11 +249,11 @@ const createReminder = tool({
         reminder_name: 'Med Alarm',
         cron_schedule: '0 22 * * *',
         repeats: true,
-        message_content: 'It\'s time to take your meds!',
+        message_content: 'It\'s time to take your meds, [@2]!',
       },
     },
   ],
-  execute: async (input: ReminderTable): Promise<{ result: 'success' | 'failure', message: string }> => {
+  execute: async (input: ReminderTable, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message: string }> => {
     // a channel in that server, or for a DM with the bot's owner, the DM itself
     const outputChannel = await fetchServerChannel(input.server_id, input.channel_id);
     if (!outputChannel) {
@@ -275,7 +284,7 @@ const createReminder = tool({
       };
     }
 
-    addReminder(input);
+    addReminder({ ...input, message_content: resolveReminderRefs(context, input.message_content) });
     cron.schedule(input.cron_schedule, () => sendReminder(outputChannel, input.server_id, input.reminder_name), {
       name: `${input.server_id}${input.reminder_name}`,
     });
@@ -295,9 +304,10 @@ const editReminder = tool({
 
     cron_schedule: zod.string().describe('Cron schedule the reminder should be sent at'),
     repeats: zod.boolean().describe('Whether to repeat the schedule (true), or just delete it after a single use (false)'),
-    message_content: zod.string().describe('Content of the reminder to send'),
+    message_content: zod.string().describe(REMINDER_CONTENT_DESCRIPTION),
   }),
-  execute: async (input: ReminderTable): Promise<{ result: 'success' | 'failure', message: string }> => {
+  contextSchema: replyContextSchema,
+  execute: async (input: ReminderTable, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message: string }> => {
     // a channel in that server, or for a DM with the bot's owner, the DM itself
     const outputChannel = await fetchServerChannel(input.server_id, input.channel_id);
     if (!outputChannel) {
@@ -343,7 +353,7 @@ const editReminder = tool({
 
       reminder.cron_schedule = input.cron_schedule;
       reminder.channel_id = input.channel_id;
-      reminder.message_content = input.message_content;
+      reminder.message_content = resolveReminderRefs(context, input.message_content);
       reminder.repeats = input.repeats;
 
       updateReminder(reminder);
