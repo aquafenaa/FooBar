@@ -5,7 +5,7 @@ import * as sqliteVec from 'sqlite-vec';
 import cron from 'node-cron';
 import { readFileSync } from 'fs';
 
-import { AutomaticResponseTable, ReminderTable, HeartbeatTable, McpServerTable, CounterTable, ChatbotSubscriberTable, ChatbotTable, ChatbotPromptTable, HeartBoardEmojiTable, HeartBoardMessageTable, HeartBoardTable, SavedAnonymizedChat, ServerTable, VoicePingInputTable, VoicePingTable, MemoryTable, ConversationTable, ConversationMessageTable, SimilarMessage, UserTable, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable } from './types/schema';
+import { AutomaticResponseTable, ReminderTable, HeartbeatTable, McpServerTable, CounterTable, ChatbotSubscriberTable, ChatbotTable, ChatbotPromptTable, HeartBoardEmojiTable, HeartBoardMessageTable, HeartBoardTable, SavedAnonymizedChat, ServerTable, VoicePingInputTable, VoicePingTable, MemoryTable, SkillTable, ConversationTable, ConversationMessageTable, SimilarMessage, UserTable, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable } from './types/schema';
 import { ConfigData, ServerConfig, ServerData } from './types/bot';
 import { getBaseSystemPrompt } from './chatbot/prompts';
 import { SOURCE_SEPARATOR, toBlob } from './chatbot/conversation';
@@ -186,6 +186,54 @@ function upsertMemory(memory: MemoryTable): void {
 }
 function deleteMemory(source_id: string, name: string): void {
   db.prepare('DELETE FROM Memory WHERE source_id = ? AND name = ?').run(source_id, name);
+}
+
+// ==================== Skill ====================
+// every column but the embedding, which only sqlite reads (see getSimilarSkills), and is large
+const SKILL_COLUMNS = 'source_id, name, description, text, created_by';
+
+function getSkillsBySources(source_ids: string[]): SkillTable[] {
+  if (source_ids.length === 0) return [];
+  return db.prepare(`SELECT ${SKILL_COLUMNS} FROM Skill WHERE source_id IN (${source_ids.map(() => '?').join(', ')}) ORDER BY name`)
+    .all(...source_ids) as SkillTable[];
+}
+// an edit clears the embedding, since it's of the old text. embedSkill fills it in again
+function upsertSkill(skill: SkillTable): void {
+  db.prepare(`
+    INSERT INTO Skill (source_id, name, description, text, created_by)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(source_id, name) DO UPDATE SET
+      name = excluded.name,
+      description = excluded.description,
+      embedding = CASE WHEN text = excluded.text THEN embedding END,
+      text = excluded.text
+  `).run(skill.source_id, skill.name, skill.description, skill.text, skill.created_by);
+}
+function deleteSkill(source_id: string, name: string): void {
+  db.prepare('DELETE FROM Skill WHERE source_id = ? AND name = ?').run(source_id, name);
+}
+function getUnembeddedSkills(): SkillTable[] {
+  return db.prepare(`SELECT ${SKILL_COLUMNS} FROM Skill WHERE embedding IS NULL`).all() as SkillTable[];
+}
+// only if its text is still what was embedded, so an edit made while the embedding call ran isn't given the old one
+function setSkillEmbedding(skill: SkillTable, embedding: number[]): void {
+  db.prepare('UPDATE Skill SET embedding = ? WHERE source_id = ? AND name = ? AND text = ?').run(toBlob(embedding), skill.source_id, skill.name, skill.text);
+}
+/**
+ * The skills from the given sources at least min similar to an embedding, most similar first.
+ * The similarity is computed by sqlite-vec, so no embedding leaves the database
+ */
+function getSimilarSkills(embedding: number[], source_ids: string[], min: number): SkillTable[] {
+  if (source_ids.length === 0 || embedding.length === 0) return [];
+  return db.prepare(`
+    SELECT ${SKILL_COLUMNS} FROM (
+      SELECT *, 1 - vec_distance_cosine(embedding, ?) AS similarity
+      FROM Skill
+      WHERE embedding IS NOT NULL AND source_id IN (${source_ids.map(() => '?').join(', ')})
+    )
+    WHERE similarity >= ?
+    ORDER BY similarity DESC
+  `).all(toBlob(embedding), ...source_ids, min) as SkillTable[];
 }
 
 // ==================== Conversation ====================
@@ -1208,6 +1256,7 @@ export {
   getConversationMessages, insertConversationMessage, setConversationMessageEmbeddings, getSimilarConversationMessages, isConversationMessage, updateConversationMessageContent, deleteConversationMessageByID, deleteConversationMessage, clearConversationMessages, getConversationTokenCount,
   insertConversationFile, getConversationFiles,
   getMemory, getMemoriesBySource, upsertMemory, deleteMemory,
+  getSkillsBySources, upsertSkill, deleteSkill, getUnembeddedSkills, setSkillEmbedding, getSimilarSkills,
   getConversationSummary, getConversationSummaries, getConversationSummariesBySource, getConversationSummariesBySources, getLatestConversationSummaries, getSimilarConversationSummaries, upsertConversationSummary, deleteConversationSummary,
   getNextUserRef, getIndexUser, getIndexUsers, insertIndexUser, resolveUserRef, deleteIndexUser,
   getConversationToolResults, insertConversationToolResult, setToolResultsDiscarded, setToolResultDigests, clearConversationToolResults,

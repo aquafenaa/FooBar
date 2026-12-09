@@ -10,6 +10,7 @@ import { discordClient, openRouter } from '..';
 import { MAX_EMBED_LENGTH, PromptToolResult, compactToolResults, digestToolResults, endConversation, waitForCompaction, waitForSummary, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
 import localTools, { LocalTool } from './tools';
 import { getMemories, isAttached } from './context';
+import { getRelevantSkills } from './skills';
 import { AUTO_EFFORT, judgeEffort } from './effort';
 import { DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, DEFAULT_TEMPERATURE, getSupportedEfforts, reasoningFor, supportsFiles, supportsImages, supportsTemperature, supportsTools, temperatureFor } from './models';
 import { isSandboxEnabled, readNotes } from './sandbox';
@@ -615,6 +616,7 @@ const TOOL_GROUPS: { list: 'discord' | 'other', key: string, label: string, desc
   { list: 'discord', key: 'roles', label: 'Roles', description: 'Create, edit, give, remove, and delete roles, for people who could themselves', tools: ['edit_role', 'manage_role', 'delete_role'] },
   { list: 'discord', key: 'reactions', label: 'Reactions, nickname & avatar', description: 'React to messages, change its own nickname and avatar', tools: ['react_to_message', 'change_nickname', 'set_avatar'] },
   { list: 'discord', key: 'memories', label: 'Memories & summaries', description: 'Save and read memories, search past conversations', tools: ['create_memory', 'edit_memory', 'list_memories', 'search_memories', 'view_memory', 'remove_memory', 'search_summaries'] },
+  { list: 'discord', key: 'skills', label: 'Skills', description: 'Create, read, and manage its own skills', tools: ['create_skill', 'list_skills', 'view_skill', 'edit_skill', 'delete_skill'] },
   { list: 'discord', key: 'reminders', label: 'Reminders', description: 'Create and manage reminders', tools: ['create_reminder', 'edit_reminder', 'list_reminders', 'view_reminder', 'remove_reminder'] },
   { list: 'discord', key: 'heartbeats', label: 'Heartbeats', description: 'Schedule prompts for itself to run later', tools: ['list_heartbeats', 'create_heartbeat', 'edit_heartbeat', 'delete_heartbeat'] },
   { list: 'discord', key: 'counters', label: 'Counters', description: 'Change the server\'s counters', tools: ['list_counters', 'counter'] },
@@ -669,6 +671,12 @@ function getLocalTools(): Record<string, LocalTool> {
     remove_memory: localTools.removeMemory,
     search_summaries: localTools.searchSummaries,
 
+    create_skill: localTools.createSkill,
+    list_skills: localTools.listSkills,
+    view_skill: localTools.viewSkill,
+    edit_skill: localTools.editSkill,
+    delete_skill: localTools.deleteSkill,
+
     fetch_url: localTools.fetchURL,
     view_image: localTools.viewImage, // captions instead when the model has no vision, by replyContext.vision
     read_file: localTools.readFile,
@@ -715,6 +723,8 @@ function isDirtyCall(name: string, input: any): boolean {
     case 'list_memories':
     case 'search_memories':
     case 'view_memory':
+    case 'list_skills':
+    case 'view_skill':
     case 'list_counters':
     case 'list_heartbeats':
     case 'search_summaries':
@@ -832,6 +842,11 @@ function describeToolCall(name: string, input: any): [string, string] {
     case 'list_memories': return ['listed memories', ''];
     case 'search_memories': return ['searched memories for', quote(input.query)];
     case 'search_summaries': return ['searched summaries for', quote(input.query)];
+    case 'create_skill': return ['created skill', quote(input.name)];
+    case 'edit_skill': return ['edited skill', quote(input.name)];
+    case 'view_skill': return ['read skill', quote(input.name)];
+    case 'delete_skill': return ['deleted skill', quote(input.name)];
+    case 'list_skills': return input.name ? ['searched skills for', quote(input.name)] : ['listed skills', ''];
     case 'list_counters': return ['listed counters', ''];
     case 'list_heartbeats': return ['listed heartbeats', ''];
     case 'counter': return [`${actionVerbs[input.action] ?? input.action} counter`, quote(input.name)];
@@ -1074,6 +1089,10 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   const relevantMessageStr = relevantMessages.map((msg) => `<msg date="${formatDate(msg.timestamp)}"${msg.role === 'assistant' ? ' you="true"' : ''} user_id="${msg.author_id}" nick="${msg.author_name}"`
     + `${msg.server_id && msg.server_id !== serverID ? ` server_id="${msg.server_id}"` : ''}${msg.channel_id ? ` channel_id="${msg.channel_id}"` : ''}>${msg.message_content}</msg>`).join('\n');
   const memories = getMemories(serverID);
+  // only their name and description: the model reads the whole of one with view_skill when it needs it
+  const attr = (value: string) => value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  const skillStr = getRelevantSkills(serverID, promptEmbedding)
+    .map((skill) => `<skill name="${attr(skill.name)}">${skill.description}</skill>`).join('\n');
   const workspaceNotes = useSandbox ? await readNotes() : '';
   // given to every tool by the bot, never by the model
   const replyContext = {
@@ -1103,6 +1122,10 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     <memory_list>
       ${memories.map((memory) => memory.name).join('\n')}
     </memory_list>
+    ${skillStr ? `<skills>
+      Skills that may relate to this conversation: instructions for how to do something. Read the whole of one with view_skill before following it.
+      ${skillStr}
+    </skills>` : ''}
     ${workspaceNotes ? `<workspace_notes>
       ${workspaceNotes}
     </workspace_notes>` : ''}
@@ -1168,6 +1191,11 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     toModelTool('view_memory', localTools.viewMemory),
     toModelTool('remove_memory', localTools.removeMemory),
     toModelTool('search_summaries', localTools.searchSummaries),
+    toModelTool('create_skill', localTools.createSkill),
+    toModelTool('list_skills', localTools.listSkills),
+    toModelTool('view_skill', localTools.viewSkill),
+    toModelTool('edit_skill', localTools.editSkill),
+    toModelTool('delete_skill', localTools.deleteSkill),
     toModelTool('fetch_url', localTools.fetchURL),
     // the same tool either way, but a model without vision is told it gets a description of the image, and can ask about it
     toModelTool('view_image', vision ? localTools.viewImage : localTools.viewImageCaptioned),

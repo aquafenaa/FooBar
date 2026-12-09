@@ -11,6 +11,7 @@ import { addResponseMessage, deleteConversationMessageByID, deleteHeartBoardMess
 import { inputToSchedule, safeFetch, sendReminder } from './utils';
 import { scheduleExpireTask } from './chatbot/conversation';
 import { loadModels } from './chatbot/models';
+import { embedMissingSkills } from './chatbot/skills';
 import { dmRecipient, ensureDMServer, fetchServerChannel, handleDMCommand, isDMServer, isDMUser } from './chatbot/dm';
 
 const heartboardEmbedBuilder = (author: GuildMember | null, message: Message<boolean> | PartialMessage<boolean>, reaction: MessageReaction): BaseMessageOptions => {
@@ -188,6 +189,7 @@ function clientEvents(discordClient: Client) {
 
     // verify all server data
     updateDatabase();
+    embedMissingSkills(); // not awaited: a skill without an embedding is only left out of prompts until it has one
 
     const guilds = await discordClient.guilds.fetch();
     guilds.forEach(async (guild) => {

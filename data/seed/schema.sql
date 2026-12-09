@@ -131,6 +131,18 @@ CREATE TABLE IF NOT EXISTS Memory(
   PRIMARY KEY (source_id, name)
 );
 
+-- instructions given to the chatbot when they relate to what's being said, found by similarity to their text
+CREATE TABLE IF NOT EXISTS Skill(
+  source_id VARCHAR(50) NOT NULL, -- 'main' if shared between attached servers, or a detached server's id
+  name VARCHAR(100) NOT NULL COLLATE NOCASE,
+  description TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_by VARCHAR(4) NOT NULL, -- 'user' (with /skills) or 'bot' (with its tools)
+  embedding BLOB, -- of its text. NULL until it's embedded, which startup retries
+
+  PRIMARY KEY (source_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS Conversation(
   conversation_id VARCHAR(50) PRIMARY KEY,
   platform VARCHAR(50) NOT NULL,

@@ -1,7 +1,7 @@
 import { Snowflake } from 'discord.js';
 
-import { getAttachedServers, getChatbot, getMemoriesBySource } from '../data';
-import { MemoryTable } from '../types/schema';
+import { getAttachedServers, getChatbot, getMemoriesBySource, getSkillsBySources } from '../data';
+import { MemoryTable, SkillTable } from '../types/schema';
 
 // source_id of the context shared between every attached server, making up the bot's "one personality"
 const MAIN_SOURCE = 'main';
@@ -42,4 +42,29 @@ function findMemory(server_id: Snowflake, name: string): MemoryTable | undefined
   return getMemories(server_id).find((memory) => memory.name.toLowerCase() === key);
 }
 
-export { MAIN_SOURCE, isAttached, getContextSources, getMemories, findMemory };
+// where a server's skills can come from, in the order a name clash is settled: its own first, then main, then the other attached servers'
+function getSkillSources(server_id: Snowflake): string[] {
+  if (!isAttached(server_id)) return [server_id];
+  return [server_id, MAIN_SOURCE, ...getContextSources(server_id).filter((source) => source !== server_id)];
+}
+/**
+ * Every skill the server's chatbot has, one per name (not case-sensitive), picked like getMemories.
+ * Attached, that's the shared ones plus any an attached server made while it was detached. Detached, only its own
+ */
+function getSkills(server_id: Snowflake): SkillTable[] {
+  const sources = getSkillSources(server_id);
+  const rank = (source: string) => sources.indexOf(source);
+  const byName = new Map<string, SkillTable>();
+  getSkillsBySources(sources).sort((a, b) => rank(a.source_id) - rank(b.source_id)).forEach((skill) => {
+    const key = skill.name.toLowerCase();
+    if (!byName.has(key)) byName.set(key, skill);
+  });
+  return [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+// the skill with this name (not case-sensitive), picked the same way as getSkills
+function findSkill(server_id: Snowflake, name: string): SkillTable | undefined {
+  const key = name.trim().toLowerCase();
+  return getSkills(server_id).find((skill) => skill.name.toLowerCase() === key);
+}
+
+export { MAIN_SOURCE, isAttached, getContextSources, getMemories, findMemory, getSkillSources, getSkills, findSkill };

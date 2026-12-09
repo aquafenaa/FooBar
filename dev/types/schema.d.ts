@@ -105,6 +105,13 @@ interface MemoryTable {
   source_id: string, // where the memory belongs: the server id on discord, the post path on bluesky, or 'main' if shared between servers
   content: string,
 }
+interface SkillTable {
+  source_id: string, // 'main' if shared between attached servers, or a detached server's id
+  name: string,
+  description: string,
+  text: string,
+  created_by: 'user' | 'bot',
+}
 interface ConversationTable {
   conversation_id: string,
   platform: 'discord' | 'bluesky',
@@ -244,5 +251,5 @@ interface McpServerTable {
 export {
   ServerTable, UserTable, // ChannelTable, MessageTable, /* Core structures */
   AutomaticResponseTable, ResponseMessageTable, ReminderTable, HeartbeatTable, McpServerTable, CounterTable, HeartBoardTable, HeartBoardEmojiTable, HeartBoardMessageTable, VoicePingTable, VoicePingInputTable, /* Features */
-  ChatbotTable, ChatbotToolTable, ChatbotPromptTable, SavedAnonymizedChat, ChatbotSubscriberTable, MemoryTable, ConversationTable, ConversationMessageTable, SimilarMessage, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable, /* AI-related structures */
+  ChatbotTable, ChatbotToolTable, ChatbotPromptTable, SavedAnonymizedChat, ChatbotSubscriberTable, MemoryTable, SkillTable, ConversationTable, ConversationMessageTable, SimilarMessage, ConversationFileTable, ConversationSummaryTable, ConversationToolResultTable, ToolResultDiscard, IndexUserTable, IndexMessageTable, IndexChannelTable, IndexRoleTable, /* AI-related structures */
 };

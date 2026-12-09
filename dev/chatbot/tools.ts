@@ -3,11 +3,12 @@ import cron from 'node-cron';
 import { AnyThreadChannel, ChannelType, DMChannel, Embed, EmbedBuilder, Guild, GuildBasedChannel, GuildMember, GuildTextBasedChannel, Message, PermissionFlagsBits, Role, Snowflake } from 'discord.js';
 
 import { discordClient } from '..';
-import { addReminder, deleteCounter, deleteMemory, deleteReminder, getCounter, getCountersByServer, getHeartbeat, getHeartbeatsByServer, insertHeartbeat, updateHeartbeat, getIndexChannel, getNextChannelRef, insertIndexChannel, getIndexUser, getNextUserRef, insertIndexUser, getIndexRole, getNextRoleRef, insertIndexRole, resolveRoleRef, getReminder, getRemindersByServer, getServer, incrementCounter, insertCounter, insertConversationMessage, setCounterValue, resolveChannelRef, resolveMessageRef, resolveUserRef, updateReminder, upsertMemory, upsertDiscordUser } from '../data';
-import { HeartbeatTable, MemoryTable, ReminderTable } from '../types/schema';
+import { addReminder, deleteCounter, deleteMemory, deleteReminder, getCounter, getCountersByServer, getHeartbeat, getHeartbeatsByServer, insertHeartbeat, updateHeartbeat, getIndexChannel, getNextChannelRef, insertIndexChannel, getIndexUser, getNextUserRef, insertIndexUser, getIndexRole, getNextRoleRef, insertIndexRole, resolveRoleRef, getReminder, getRemindersByServer, getServer, incrementCounter, insertCounter, insertConversationMessage, setCounterValue, resolveChannelRef, resolveMessageRef, resolveUserRef, updateReminder, upsertMemory, upsertDiscordUser, upsertSkill, deleteSkill } from '../data';
+import { HeartbeatTable, MemoryTable, ReminderTable, SkillTable } from '../types/schema';
 import { estimateTokens, safeFetch, sendReminder } from '../utils';
 import { chatbotMentions, formatReactions, formatResponse, resolveRefs } from './chatbot';
-import { MAIN_SOURCE, findMemory, getMemories, isAttached } from './context';
+import { MAIN_SOURCE, findMemory, findSkill, getMemories, getSkills, isAttached } from './context';
+import { embedSkill } from './skills';
 import { MAX_BOT_HEARTBEATS, removeHeartbeat, scheduleHeartbeat } from './heartbeat';
 import { MAX_TIMEOUT, isSandboxEnabled, sandboxExec } from './sandbox';
 import { captionImage, fetchImage, fetchImageBytes, imageType } from './vision';
@@ -643,6 +644,116 @@ const removeMemory = tool({
         result: 'failure',
         message: error.toString(),
       };
+    }
+  },
+});
+
+const MAX_SKILL_NAME_LENGTH = 100;
+
+const createSkill = tool({
+  description: 'Create a skill: instructions for how to do something, for yourself in later conversations. '
+    + 'When a conversation relates to its text, its name and description are given to you under <skills>, and you read the rest with view_skill. '
+    + 'Write the description so you can tell from it alone when the skill applies.',
+  inputSchema: zod.object({
+    name: zod.string().describe(`Name of the skill, up to ${MAX_SKILL_NAME_LENGTH} characters. Not case-sensitive`),
+    description: zod.string().describe('One or two sentences on what the skill is for, and when to use it'),
+    text: zod.string().describe('The instructions themselves'),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { name: string, description: string, text: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message: string }> => {
+    const name = input.name.trim();
+    if (!name || name.length > MAX_SKILL_NAME_LENGTH) return { result: 'failure', message: `The name must be 1 to ${MAX_SKILL_NAME_LENGTH} characters.` };
+    if (findSkill(context.server_id, name)) return { result: 'failure', message: 'There is already a skill with this name!' };
+
+    // shared with every attached server, unless this one is detached
+    const skill: SkillTable = { source_id: context.shareable ? MAIN_SOURCE : context.server_id, name, description: input.description, text: input.text, created_by: 'bot' };
+    try {
+      upsertSkill(skill);
+      embedSkill(skill);
+      return { result: 'success', message: 'Successfully created skill!' };
+    } catch (error: any) {
+      return { result: 'failure', message: error.toString() };
+    }
+  },
+});
+const listSkills = tool({
+  description: 'List your skills, by name and description. Give a name to only list the skills whose name contains it.',
+  inputSchema: zod.object({
+    name: zod.string().optional().describe('Part of a skill\'s name to look for, not case-sensitive. Leave out to list every skill'),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { name?: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', skills?: { name: string, description: string, created_by: string }[], message: string }> => {
+    const query = input.name?.trim().toLowerCase() ?? '';
+    const skills = getSkills(context.server_id)
+      .filter((skill) => skill.name.toLowerCase().includes(query))
+      .map((skill) => ({ name: skill.name, description: skill.description, created_by: skill.created_by }));
+    if (skills.length === 0) {
+      return { result: 'success', message: query ? `No skill's name contains "${input.name}".` : 'There are no skills!' };
+    }
+
+    return { result: 'success', skills, message: `Found ${skills.length} skill${skills.length === 1 ? '' : 's'}.` };
+  },
+});
+const viewSkill = tool({
+  description: 'Read the whole of a skill: its description and instructions.',
+  inputSchema: zod.object({
+    name: zod.string().describe('Name of the skill. Not case-sensitive'),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { name: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', skill?: SkillTable, message: string }> => {
+    const skill = findSkill(context.server_id, input.name);
+    if (!skill) return { result: 'failure', message: 'There is no skill with this name!' };
+
+    return { result: 'success', skill, message: 'Successfully retrieved skill' };
+  },
+});
+const editSkill = tool({
+  description: 'Edit a skill\'s description, its text, or both. Whatever is left out stays as it is.',
+  inputSchema: zod.object({
+    name: zod.string().describe('Name of the skill. Not case-sensitive'),
+    description: zod.string().optional().describe('New description of the skill'),
+    text: zod.string().optional().describe('New instructions, replacing the old ones in full'),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { name: string, description?: string, text?: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message: string }> => {
+    const skill = findSkill(context.server_id, input.name);
+    if (!skill) return { result: 'failure', message: 'There is no skill with this name!' };
+    if (input.description === undefined && input.text === undefined) return { result: 'failure', message: 'Give a new description, text, or both.' };
+    // a detached server keeps to itself, so it can't change what every attached server sees
+    if (skill.source_id === MAIN_SOURCE && !context.shareable) {
+      return { result: 'failure', message: 'This skill is shared with other servers, and this server is detached, so it can\'t be edited here.' };
+    }
+
+    // who made it stays the same, so a skill a person wrote can't be deleted by the bot just because it edited it
+    const edited: SkillTable = { ...skill, description: input.description ?? skill.description, text: input.text ?? skill.text };
+    try {
+      upsertSkill(edited);
+      if (edited.text !== skill.text) embedSkill(edited);
+      return { result: 'success', message: 'Successfully edited skill!' };
+    } catch (error: any) {
+      return { result: 'failure', message: error.toString() };
+    }
+  },
+});
+const deleteSkillTool = tool({
+  description: 'Delete a skill you created. Skills made by people can\'t be deleted with this; they can delete them with /skills.',
+  inputSchema: zod.object({
+    name: zod.string().describe('Name of the skill. Not case-sensitive'),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { name: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message: string }> => {
+    const skill = findSkill(context.server_id, input.name);
+    if (!skill) return { result: 'failure', message: 'There is no skill with this name!' };
+    if (skill.created_by !== 'bot') return { result: 'failure', message: 'This skill was made by a person, so only they can delete it, with /skills.' };
+    if (skill.source_id === MAIN_SOURCE && !context.shareable) {
+      return { result: 'failure', message: 'This skill is shared with other servers, and this server is detached, so it can\'t be deleted here.' };
+    }
+
+    try {
+      deleteSkill(skill.source_id, skill.name);
+      return { result: 'success', message: 'Successfully deleted skill!' };
+    } catch (error: any) {
+      return { result: 'failure', message: error.toString() };
     }
   },
 });
@@ -3508,4 +3619,4 @@ const addMcpTool = tool({
 });
 
 export { LocalTool };
-export default { addMcpTool, reactToMessage, changeNickname, setAvatar, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, readFile, writeFile, editFile };
+export default { addMcpTool, reactToMessage, changeNickname, setAvatar, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, createSkill, listSkills, viewSkill, editSkill, deleteSkill: deleteSkillTool, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, readFile, writeFile, editFile };

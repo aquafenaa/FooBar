@@ -28,13 +28,14 @@ import { addChatbotSubscriber, addReminder, deleteAllHeartBoardEmojis, deleteAll
   insertVoicePing, insertVoicePingInput, isChatbotSubscriber, getChatbotSubscriber, removeChatbotSubscriber, updateAutomaticResponse,
   updateHeartBoard, updateReminder, updateVoicePing, upsertChatbot, upsertConversationSummary,
   getHeartbeat, getHeartbeatsByServer, insertHeartbeat, updateHeartbeat, getMcpServer, getMcpServersByServer,
-  getPrompt, getPrompts, upsertPrompt, deletePrompt, getEnabledTools, setToolsEnabled } from './data';
-import { AutomaticResponseTable, ChatbotTable, ConversationSummaryTable, ReminderTable, HeartbeatTable, HeartBoardTable, McpServerTable, VoicePingTable } from './types/schema';
+  getPrompt, getPrompts, upsertPrompt, deletePrompt, getEnabledTools, setToolsEnabled, upsertSkill, deleteSkill } from './data';
+import { AutomaticResponseTable, ChatbotTable, ConversationSummaryTable, ReminderTable, HeartbeatTable, HeartBoardTable, McpServerTable, SkillTable, VoicePingTable } from './types/schema';
 import { removeHeartbeat, scheduleHeartbeat, triggerHeartbeat } from './chatbot/heartbeat';
 import { TOOL_GROUPS, getEmbedding, toolDefaults } from './chatbot/chatbot';
 import { DEFAULT_PROMPT_NAMES, MAX_PROMPTS, SYSTEM_PROMPT_NAME, createDefaultPrompts, getBaseSystemPrompt, invalidPromptName, promptContent, resetPrompt } from './chatbot/prompts';
 import { SOURCE_SEPARATOR, endConversation, fromSummarySource } from './chatbot/conversation';
-import { MAIN_SOURCE, findMemory, getMemories, isAttached } from './chatbot/context';
+import { MAIN_SOURCE, findMemory, findSkill, getMemories, getSkills, isAttached } from './chatbot/context';
+import { embedSkill } from './chatbot/skills';
 import { fetchServerChannel, isDMServer } from './chatbot/dm';
 import { MAX_MCP_SERVERS, listMcpToolNames, mcpGroupKey, removeMcpServer, saveMcpServer } from './chatbot/mcp';
 import { AUTO_EFFORT } from './chatbot/effort';
@@ -2212,6 +2213,166 @@ const CounterCommand: Command = {
   },
 };
 
+const MAX_SKILL_NAME_LENGTH = 100;
+const MAX_SKILL_DESCRIPTION_LENGTH = 500;
+
+const SkillsCommand: Command = {
+  data: new SlashCommandBuilder().setName('skills').setDescription('Give the chatbot skills: instructions it\'s shown when a conversation relates to them')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator) // a skill goes into the prompt of every attached server
+    .addSubcommand((createSubcommand) => createSubcommand.setName('create').setDescription('Create a skill'))
+    .addSubcommand((editSubcommand) => editSubcommand.setName('edit').setDescription('Edit a skill')
+      .addStringOption((nameOption) => nameOption.setName('name').setDescription('Name of the skill to edit')
+        .setRequired(true).setAutocomplete(true)))
+    .addSubcommand((viewSubcommand) => viewSubcommand.setName('view').setDescription('View the whole of a skill')
+      .addStringOption((nameOption) => nameOption.setName('name').setDescription('Name of the skill to view')
+        .setRequired(true).setAutocomplete(true)))
+    .addSubcommand((listSubcommand) => listSubcommand.setName('list').setDescription('List every skill, by name and description'))
+    .addSubcommand((deleteSubcommand) => deleteSubcommand.setName('delete').setDescription('Delete a skill')
+      .addStringOption((nameOption) => nameOption.setName('name').setDescription('Name of the skill to delete')
+        .setRequired(true).setAutocomplete(true))),
+  async execute(interaction: ChatInputCommandInteraction, serverID: Snowflake): Promise<void> {
+    const subcommand = interaction.options.getSubcommand();
+    const nameOption = interaction.options.getString('name');
+
+    // attached servers share their skills, like memories. see getSkills
+    const scopeLabel = (skill: SkillTable) => {
+      if (skill.source_id === MAIN_SOURCE) return 'shared';
+      return skill.source_id === serverID ? 'this server' : 'another server';
+    };
+    const madeBy = (skill: SkillTable) => (skill.created_by === 'bot' ? 'made by the chatbot' : 'made by a person');
+
+    // create and edit share one modal, filled in with the skill being edited
+    if (subcommand === 'create' || subcommand === 'edit') {
+      const existing = subcommand === 'edit' ? findSkill(serverID, nameOption!) : undefined;
+      if (subcommand === 'edit' && !existing) {
+        interaction.reply({ content: 'There is no skill with that name!', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      const skillModal = new ModalBuilder().setTitle(existing ? `Edit Skill: ${existing.name}`.substring(0, 45) : 'Create Skill');
+      const note = overflowNote(existing?.text, 'skill');
+      if (note) skillModal.addTextDisplayComponents(note);
+      skillModal.addLabelComponents(
+        textField('name', 'Name', {
+          value: existing?.name,
+          maxLength: MAX_SKILL_NAME_LENGTH,
+          placeholder: 'e.g. Code review',
+          description: existing ? 'Change it to rename the skill. Not case-sensitive' : 'Not case-sensitive',
+        }),
+        textField('description', 'Description', {
+          paragraph: true,
+          value: existing?.description,
+          maxLength: MAX_SKILL_DESCRIPTION_LENGTH,
+          placeholder: 'e.g. How to review code someone shares: what to look for, and how to give feedback.',
+          description: 'What it\'s for, and when to use it. Shown to the chatbot when the skill is relevant',
+        }),
+        textField('text', 'Instructions', {
+          paragraph: true,
+          value: existing?.text,
+          description: 'What the chatbot reads when it uses the skill. Also how it\'s found: by similarity to the conversation',
+        }),
+      );
+
+      const submit = await askModal(interaction, skillModal);
+      if (!submit) return;
+
+      const name = submit.fields.getTextInputValue('name').trim();
+      const description = submit.fields.getTextInputValue('description').trim();
+      const text = submit.fields.getTextInputValue('text');
+      if (!name) {
+        rejectModal(submit, 'The name can\'t be blank!', text);
+        return;
+      }
+
+      // a rename can't take another skill's name. a change of casing is fine, since names aren't case-sensitive
+      const clash = findSkill(serverID, name);
+      const isSelf = existing && clash && clash.source_id === existing.source_id && clash.name.toLowerCase() === existing.name.toLowerCase();
+      if (clash && !isSelf) {
+        rejectModal(submit, `There's already a skill named "${clash.name}"!`, text);
+        return;
+      }
+
+      // an existing skill stays where it is, and keeps who made it. a new one is shared, unless this server is detached.
+      // the old row goes first on a rename, so a casing-only rename isn't deleted along with it
+      const skill: SkillTable = {
+        source_id: existing?.source_id ?? (isAttached(serverID) ? MAIN_SOURCE : serverID),
+        name,
+        description,
+        text,
+        created_by: existing?.created_by ?? 'user',
+      };
+      const renamed = existing && existing.name !== name;
+      if (renamed) deleteSkill(existing.source_id, existing.name);
+      upsertSkill(skill);
+      if (!existing || renamed || existing.text !== text) embedSkill(skill); // a rename drops the old row, and its embedding with it
+
+      submit.reply({
+        content: `Successfully ${existing ? 'updated' : 'created'} ${skill.source_id === MAIN_SOURCE ? 'shared ' : ''}skill **${name}**${renamed ? ` (renamed from "${existing.name}")` : ''}!`,
+        flags: MessageFlags.Ephemeral,
+      });
+      return;
+    }
+    if (subcommand === 'list') {
+      const skills = getSkills(serverID);
+      if (skills.length === 0) {
+        interaction.reply({ content: 'There are no skills yet! Create one with `/skills create`.', flags: MessageFlags.Ephemeral });
+        return;
+      }
+
+      // embeds cap at 25 fields, 1024 chars per field, and 6000 chars total, so show the skills that fit
+      const fields: { name: string, value: string }[] = [];
+      let totalLength = 0;
+      for (const skill of skills) {
+        const field = {
+          name: `${skill.name} (${scopeLabel(skill)}, ${madeBy(skill)})`.substring(0, 256),
+          value: (skill.description.length > 300 ? `${skill.description.substring(0, 297)}...` : skill.description) || '*No description*',
+        };
+        if (fields.length === 25 || totalLength + field.name.length + field.value.length > 5_800) break;
+
+        fields.push(field);
+        totalLength += field.name.length + field.value.length;
+      }
+
+      const skillsEmbed = new EmbedBuilder().setTitle('Skills')
+        .addFields(...fields)
+        .setFooter({ text: `Showing ${fields.length} of ${skills.length} skills. View one by name to see all of it` });
+      interaction.reply({ embeds: [skillsEmbed], flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    const skill = findSkill(serverID, nameOption!);
+    if (!skill) {
+      interaction.reply({ content: 'There is no skill with that name!', flags: MessageFlags.Ephemeral });
+      return;
+    }
+
+    if (subcommand === 'view') {
+      // an embed's description holds 4096 characters, so a longer skill's instructions come as a file too
+      const EMBED_TEXT_LIMIT = 4_000;
+      const tooLong = skill.text.length > EMBED_TEXT_LIMIT;
+      const skillEmbed = new EmbedBuilder().setTitle(skill.name.substring(0, 256))
+        .setDescription(tooLong ? `${skill.text.substring(0, EMBED_TEXT_LIMIT)}…` : skill.text || '*No instructions*')
+        .addFields({ name: 'Description', value: (skill.description || '*No description*').substring(0, 1024) })
+        .setFooter({ text: `${scopeLabel(skill)} · ${madeBy(skill)}${tooLong ? ' · cut short, the whole of it is attached' : ''}` });
+      const files = tooLong ? [new AttachmentBuilder(Buffer.from(skill.text, 'utf-8'), { name: 'skill.md' })] : [];
+      interaction.reply({ embeds: [skillEmbed], files, flags: MessageFlags.Ephemeral });
+      return;
+    }
+    if (subcommand === 'delete') {
+      deleteSkill(skill.source_id, skill.name);
+      interaction.reply({ content: `Successfully deleted ${skill.source_id === MAIN_SOURCE ? 'shared ' : ''}skill **${skill.name}**!`, flags: MessageFlags.Ephemeral });
+    }
+  },
+  async autocomplete(interaction: AutocompleteInteraction, serverID: Snowflake) {
+    const focusedValue = interaction.options.getFocused().toLowerCase();
+
+    const filtered = getSkills(serverID)
+      .filter((skill) => skill.name.toLowerCase().includes(focusedValue))
+      .slice(0, 25);
+    await interaction.respond(filtered.map((skill) => ({ name: skill.name.substring(0, 100), value: skill.name.substring(0, 100) })));
+  },
+};
+
 commandMap.set(ChatbotCommand.data.name, ChatbotCommand);
 commandMap.set(SubscribeCommand.data.name, SubscribeCommand);
 commandMap.set(UnsubscribeCommand.data.name, UnsubscribeCommand);
@@ -2222,9 +2383,10 @@ commandMap.set(ReminderCommand.data.name, ReminderCommand);
 commandMap.set(HeartbeatCommand.data.name, HeartbeatCommand);
 commandMap.set(CounterCommand.data.name, CounterCommand);
 commandMap.set(McpCommand.data.name, McpCommand);
+commandMap.set(SkillsCommand.data.name, SkillsCommand);
 
 // the commands a DM with the bot's owner has too. the rest are built around things only servers have: members, voice channels, reactions on a board
 const dmCommandMap: Map<string, Command> = new Map();
-[ChatbotCommand, ReminderCommand, HeartbeatCommand, CounterCommand, McpCommand].forEach((command) => dmCommandMap.set(command.data.name, command));
+[ChatbotCommand, ReminderCommand, HeartbeatCommand, CounterCommand, McpCommand, SkillsCommand].forEach((command) => dmCommandMap.set(command.data.name, command));
 
-export { commandMap, dmCommandMap, ChatbotCommand, SubscribeCommand, UnsubscribeCommand, ResponseCommand, ReminderCommand, HeartbeatCommand, CounterCommand, McpCommand, HeartboardCommand, VoicePingCommand };
+export { commandMap, dmCommandMap, ChatbotCommand, SubscribeCommand, UnsubscribeCommand, ResponseCommand, ReminderCommand, HeartbeatCommand, CounterCommand, McpCommand, SkillsCommand, HeartboardCommand, VoicePingCommand };
