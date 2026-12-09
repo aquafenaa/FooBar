@@ -8,7 +8,7 @@ import { ChatbotTable, ConversationMessageTable, ConversationTable, Conversation
 import { estimateTokens, millisToCronSchedule, safeFetch, splitPoint, trackFence } from '../utils';
 import { discordClient, openRouter } from '..';
 import { MAX_EMBED_LENGTH, PromptToolResult, compactToolResults, digestToolResults, endConversation, waitForCompaction, waitForSummary, getRelevantMessages, getRelevantSummaries, getToolResultTokenCount, getVisibleToolResults, splitToolResults, summarizeConversation, toolResultText } from './conversation';
-import localTools, { LocalTool } from './tools';
+import localTools, { LocalTool, OutgoingFile, bindReplyFiles } from './tools';
 import { getMemories, isAttached } from './context';
 import { getRelevantSkills } from './skills';
 import { AUTO_EFFORT, judgeEffort } from './effort';
@@ -544,6 +544,7 @@ interface GeneratedReply {
   stopReason?: StopReason, // why it ended before the model was done, if it did
   // its own tool results, as they were when it finished, for continuing it even after its conversation is summarized (which deletes them)
   toolResults: ConversationToolResultTable[],
+  files: OutgoingFile[], // attached to it with attach_file, to go on its first message
 }
 
 // why a reply ended before the model was done: Stop was pressed, it ran out of tool rounds, or its response was cut off (e.g. out of output tokens)
@@ -565,6 +566,7 @@ interface ReplyControl {
   restart?: AbortSignal,
   toolCallIDs: string[], // the tool results it saved, filled in as it goes, so a cancelled reply's can be marked as such
   toolCalls: { name: string, input: unknown }[], // the tools it's used, for the summary above it. kept across restarts
+  files: OutgoingFile[], // what attach_file has attached to it. kept across restarts, like what its other tools did
 }
 
 // what a reply being written shows, on its status message, or in place of the reply while it's retried. under the tools it's used so far
@@ -623,7 +625,7 @@ const TOOL_GROUPS: { list: 'discord' | 'other', key: string, label: string, desc
   { list: 'other', key: 'web_search', label: 'Web search', description: 'Search the web', tools: ['web_search'] },
   { list: 'other', key: 'fetch_url', label: 'Fetch URLs', description: 'Read web pages and call APIs', tools: ['fetch_url'] },
   { list: 'other', key: 'workspace', label: 'Workspace', description: 'Run commands and write files in its sandbox', tools: ['shell', 'run_command', 'write_file', 'edit_file'] },
-  { list: 'other', key: 'images', label: 'Images & files', description: 'Look at images, and read files from URLs or its workspace', tools: ['view_image', 'read_file'] },
+  { list: 'other', key: 'images', label: 'Images & files', description: 'Look at images, read files from URLs or its workspace, and attach files to its replies', tools: ['view_image', 'read_file', 'attach_file'] },
   { list: 'other', key: 'x_search', label: 'X search', description: 'Search posts on X (costs about 5 cents a search)', tools: ['x_search'] },
   { list: 'other', key: 'bluesky', label: 'Bluesky', description: 'Read Bluesky, and post or DM where it\'s logged in', tools: ['bluesky', 'bluesky_act', 'bluesky_dms'] },
   { list: 'other', key: 'metacog', label: 'Metacog', description: 'Shift its own mindset, or structure its reasoning', tools: ['metacog'] },
@@ -680,6 +682,7 @@ function getLocalTools(): Record<string, LocalTool> {
     fetch_url: localTools.fetchURL,
     view_image: localTools.viewImage, // captions instead when the model has no vision, by replyContext.vision
     read_file: localTools.readFile,
+    attach_file: localTools.attachFile,
     list_counters: localTools.listCounters,
     counter: localTools.counter,
     metacog: localTools.metacog,
@@ -725,6 +728,7 @@ function isDirtyCall(name: string, input: any): boolean {
     case 'view_memory':
     case 'list_skills':
     case 'view_skill':
+    case 'attach_file': // its files only go out with the reply, so if the reply is cancelled, nothing happened
     case 'list_counters':
     case 'list_heartbeats':
     case 'search_summaries':
@@ -842,6 +846,7 @@ function describeToolCall(name: string, input: any): [string, string] {
     case 'list_memories': return ['listed memories', ''];
     case 'search_memories': return ['searched memories for', quote(input.query)];
     case 'search_summaries': return ['searched summaries for', quote(input.query)];
+    case 'attach_file': return ['attached', (input.files ?? []).map((file: any) => quote(file.name || (file.path ?? file.url ?? '').split('/').pop())).join(', ')];
     case 'create_skill': return ['created skill', quote(input.name)];
     case 'edit_skill': return ['edited skill', quote(input.name)];
     case 'view_skill': return ['read skill', quote(input.name)];
@@ -1106,6 +1111,9 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     vision, // view_image shows the image itself, or a caption of it for a model without vision
     requester_id: userMessage?.author.id, // role tools check what they could do themselves. a heartbeat has no one asking
   };
+  // attach_file adds to these. a silent heartbeat's reply isn't posted, so it has nowhere to attach them, and is told to use send_message
+  const replyFiles = trigger.control?.files ?? [];
+  if (!heartbeat?.silent) bindReplyFiles(replyContext, replyFiles);
 
   // the server's prompt modules in order, by default `system` (SYSTEM.md, unless it's been set) and `persona`
   const systemPrompt = `${buildPromptModules(serverID)}
@@ -1199,7 +1207,8 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
     toModelTool('fetch_url', localTools.fetchURL),
     // the same tool either way, but a model without vision is told it gets a description of the image, and can ask about it
     toModelTool('view_image', vision ? localTools.viewImage : localTools.viewImageCaptioned),
-    toModelTool('read_file', localTools.readFile), // offered without a workspace too, where it can still read urls
+    toModelTool('read_file', localTools.readFile),
+    toModelTool('attach_file', localTools.attachFile), // nothing is sent until the reply is, so a cancelled reply's files are never posted // offered without a workspace too, where it can still read urls
     toModelTool('list_counters', localTools.listCounters),
     toModelTool('counter', localTools.counter),
     toModelTool('metacog', localTools.metacog),
@@ -1506,13 +1515,19 @@ async function generateReply(serverID: Snowflake, trigger: ReplyTrigger): Promis
   }
 
   // a heartbeat with nothing worth saying stays silent. its caller decides whether there's anything to summarize
+  // unless it attached files, which are posted either way, without the text saying there was nothing to post
   const replyText = streamStr.trim();
-  if (heartbeat && (!replyText || replyText.replace(/[.!]+$/, '') === HEARTBEAT_OK)) return { conversation_id: conversation.conversation_id, chunks: [], toolResults };
+  const nothingToSay = !replyText || replyText.replace(/[.!]+$/, '') === HEARTBEAT_OK;
+  if (heartbeat && nothingToSay && replyFiles.length === 0) return { conversation_id: conversation.conversation_id, chunks: [], toolResults, files: [] };
+  if (heartbeat && nothingToSay) streamStr = '';
 
   // a continuation goes on right after the reply's text, so the tools it used are listed at its end, in a paragraph of their own
+  // the model's text without blank lines before it (some models start with a few after their tool calls) or whitespace after it.
+  // only whole blank lines, so a reply starting with indented text keeps its indent
   const header = formatToolHeader(toolCalls);
-  const chunks = await formatResponse(conversation.conversation_id, (continuation ? [streamStr, header] : [header, streamStr]).filter(Boolean).join('\n\n'));
-  return { conversation_id: conversation.conversation_id, chunks, stopReason, toolResults };
+  const text = streamStr.replace(/^\s*\n/, '').trimEnd();
+  const chunks = await formatResponse(conversation.conversation_id, (continuation ? [text, header] : [header, text]).filter(Boolean).join('\n\n'));
+  return { conversation_id: conversation.conversation_id, chunks, stopReason, toolResults, files: [...replyFiles] };
 }
 
 export { Continuation, GeneratedReply, ReplyControl, StopReason, splitLongMessage, TOOL_GROUPS, toolDefaults,THINKING_STATUS, TYPING_STATUS, STOPPED_STATUS, setWriting, getEmbedding, getEmbeddings, formatReactions, formatResponse, resolveRefs, chatbotMentions, generateReply, isAllowedServer, markMessageDeleted };

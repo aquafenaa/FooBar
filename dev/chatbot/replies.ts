@@ -5,12 +5,13 @@
 // versions are kept in memory, so the buttons on replies from before a restart stop working.
 // while a reply is being written, its status message has Stop (no more tools, answer now) and Cancel (throw it all away) buttons, and so do a retry and a continuation.
 // in a DM, there's a 🗑️ button on the far right too, which deletes the reply
-import { ActionRowBuilder, ButtonBuilder, ButtonInteraction, ButtonStyle, ChannelType, Message, MessageFlags, PermissionFlagsBits, SendableChannels, Snowflake } from 'discord.js';
+import { ActionRowBuilder, AttachmentBuilder, ButtonBuilder, ButtonInteraction, ButtonStyle, ChannelType, Message, MessageFlags, PermissionFlagsBits, SendableChannels, Snowflake } from 'discord.js';
 
 import { setToolResultsDiscarded, updateConversationMessageContent } from '../data';
 import { ConversationToolResultTable, ToolResultDiscard } from '../types/schema';
 import { estimateTokens, safeFetch } from '../utils';
 import { GeneratedReply, ReplyControl, StopReason, THINKING_STATUS, chatbotMentions, generateReply, setWriting, splitLongMessage } from './chatbot';
+import { MAX_FILES_PER_MESSAGE, OutgoingFile } from './tools';
 
 // a reply still being written, which its Stop and Cancel buttons can cut short, and its author can add to
 interface PendingReply {
@@ -27,7 +28,7 @@ function newPendingReply(authorID: Snowflake): PendingReply {
   const stop = new AbortController();
   const cancel = new AbortController();
   const restart = new AbortController();
-  return { authorID, stop, cancel, restart, control: { stop: stop.signal, cancel: cancel.signal, restart: restart.signal, toolCallIDs: [], toolCalls: [] } };
+  return { authorID, stop, cancel, restart, control: { stop: stop.signal, cancel: cancel.signal, restart: restart.signal, toolCallIDs: [], toolCalls: [], files: [] } };
 }
 
 // a reply that was cancelled or failed: what its tools only looked up is forgotten, and what they changed is kept with a note saying so
@@ -127,6 +128,8 @@ interface ReplyState {
   versionConversations: string[],
   versionStopReasons: (StopReason | undefined)[],
   versionToolResults: ConversationToolResultTable[][],
+  versionFiles: OutgoingFile[][], // each version's files from attach_file, which go on its first message
+  shownFiles: OutgoingFile[], // the files on the first message now, so they're only uploaded again when they change
   current: number, // index of the version on screen
   busy: boolean, // a retry or continuation is generating
   pending?: PendingReply, // that retry or continuation, for its Stop and Cancel buttons
@@ -252,6 +255,8 @@ async function showVersion(state: ReplyState): Promise<void> {
   // from the message the status is in. the model sees a placeholder for those, and they aren't saved, since they're only for show
   const statusFrom = state.mode === 'continue' ? version.length - 1 : 0;
   const isStatus = (i: number) => showingStatus && i >= statusFrom;
+  // a retry being written shows only its status, so the files of the version it's replacing are taken off too
+  const files = showingStatus && state.mode === 'retry' ? [] : state.versionFiles[state.current];
 
   // messages this version doesn't need are deleted, rather than left blank
   while (state.messageIDs.length > chunks.length) {
@@ -276,16 +281,30 @@ async function showVersion(state: ReplyState): Promise<void> {
   for (const [i, id] of state.messageIDs.entries()) {
     const content = chunks[i];
     const isLast = i === state.messageIDs.length - 1;
-    // the last one is always edited, since its buttons change too
-    if (content !== state.shown[i] || isLast) {
-      await state.channel.messages.edit(id, { content, components: isLast ? buttonRows(state) : [], allowedMentions: chatbotMentions(state.serverID, content) });
+    // the last one is always edited, since its buttons change too. the first one when its files change, which replaces them all
+    const filesChanged = i === 0 && !sameFiles(files, state.shownFiles);
+    if (content !== state.shown[i] || isLast || filesChanged) {
+      await state.channel.messages.edit(id, {
+        content,
+        components: isLast ? buttonRows(state) : [],
+        allowedMentions: chatbotMentions(state.serverID, content),
+        ...(filesChanged ? { files: toAttachments(files), attachments: [] } : {}),
+      });
       state.shown[i] = content;
+      if (filesChanged) state.shownFiles = files;
     }
     // while it shows a status, the model sees a placeholder for it instead
     setWriting(id, isStatus(i));
     // so the bot remembers the version on screen, if the message was already saved into its conversation. never a status, which is only for show
     if (!isStatus(i)) updateConversationMessageContent(id, content, estimateTokens(content));
   }
+}
+
+function toAttachments(files: OutgoingFile[]): AttachmentBuilder[] {
+  return files.map((file) => new AttachmentBuilder(file.data, { name: file.name }));
+}
+function sameFiles(a: OutgoingFile[], b: OutgoingFile[]): boolean {
+  return a === b || (a.length === 0 && b.length === 0);
 }
 
 // queued behind any change still being edited in. each shows whichever version is current when its turn comes
@@ -321,6 +340,8 @@ async function sendReply(serverID: Snowflake, message: Message, reply: Generated
     versionConversations: [reply.conversation_id],
     versionStopReasons: [reply.stopReason],
     versionToolResults: [reply.toolResults],
+    versionFiles: [reply.files],
+    shownFiles: reply.files,
     current: 0,
     busy: false,
     rendering: Promise.resolve(),
@@ -330,7 +351,12 @@ async function sendReply(serverID: Snowflake, message: Message, reply: Generated
 
   for (const [i, chunk] of chunks.entries()) {
     if (cancel?.aborted) break;
-    const options = { content: chunk, components: i === chunks.length - 1 ? buttonRows(state) : [], allowedMentions: chatbotMentions(state.serverID, chunk) };
+    const options = {
+      content: chunk,
+      components: i === chunks.length - 1 ? buttonRows(state) : [],
+      allowedMentions: chatbotMentions(state.serverID, chunk),
+      files: i === 0 ? toAttachments(reply.files) : [], // on the first message, which every version keeps, so they stay put as it's continued
+    };
     const sent = i === 0 ? await message.reply(options) : await message.channel.send(options); // one at a time, so they arrive in order
     state.messageIDs.push(sent.id);
     state.shown.push(chunk);
@@ -393,6 +419,7 @@ async function retry(state: ReplyState, interaction: ButtonInteraction): Promise
       state.versionConversations.push(reply.conversation_id);
       state.versionStopReasons.push(reply.stopReason);
       state.versionToolResults.push(reply.toolResults);
+      state.versionFiles.push(reply.files);
       state.current = state.versions.length - 1;
     } else {
       discardToolResults(pending, pending.cancel.signal.aborted ? 'cancelled' : 'failed'); // nothing to show for it
@@ -463,6 +490,8 @@ async function continueReply(state: ReplyState, interaction: ButtonInteraction):
       state.versionConversations[version] = reply.conversation_id;
       state.versionStopReasons[version] = reply.stopReason;
       state.versionToolResults[version] = [...state.versionToolResults[version], ...reply.toolResults];
+      // the same array when nothing was added, so they aren't uploaded again. past Discord's limit, the newest are left off
+      if (reply.files.length > 0) state.versionFiles[version] = [...state.versionFiles[version], ...reply.files].slice(0, MAX_FILES_PER_MESSAGE);
       state.current = version;
     } else {
       discardToolResults(pending, pending.cancel.signal.aborted ? 'cancelled' : 'failed'); // nothing to show for it

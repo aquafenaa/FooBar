@@ -1,6 +1,6 @@
 import { z as zod } from 'zod';
 import cron from 'node-cron';
-import { AnyThreadChannel, ChannelType, DMChannel, Embed, EmbedBuilder, Guild, GuildBasedChannel, GuildMember, GuildTextBasedChannel, Message, PermissionFlagsBits, Role, Snowflake } from 'discord.js';
+import { AnyThreadChannel, AttachmentBuilder, ChannelType, GuildPremiumTier, DMChannel, Embed, EmbedBuilder, Guild, GuildBasedChannel, GuildMember, GuildTextBasedChannel, Message, PermissionFlagsBits, Role, Snowflake } from 'discord.js';
 
 import { discordClient } from '..';
 import { addReminder, deleteCounter, deleteMemory, deleteReminder, getCounter, getCountersByServer, getHeartbeat, getHeartbeatsByServer, insertHeartbeat, updateHeartbeat, getIndexChannel, getNextChannelRef, insertIndexChannel, getIndexUser, getNextUserRef, insertIndexUser, getIndexRole, getNextRoleRef, insertIndexRole, resolveRoleRef, getReminder, getRemindersByServer, getServer, incrementCounter, insertCounter, insertConversationMessage, setCounterValue, resolveChannelRef, resolveMessageRef, resolveUserRef, updateReminder, upsertMemory, upsertDiscordUser, upsertSkill, deleteSkill } from '../data';
@@ -10,9 +10,9 @@ import { chatbotMentions, formatReactions, formatResponse, resolveRefs } from '.
 import { MAIN_SOURCE, findMemory, findSkill, getMemories, getSkills, isAttached } from './context';
 import { embedSkill } from './skills';
 import { MAX_BOT_HEARTBEATS, removeHeartbeat, scheduleHeartbeat } from './heartbeat';
-import { MAX_TIMEOUT, isSandboxEnabled, sandboxExec } from './sandbox';
+import { FileTooLargeError, MAX_TIMEOUT, isSandboxEnabled, sandboxExec, sandboxReadFile } from './sandbox';
 import { captionImage, fetchImage, fetchImageBytes, imageType } from './vision';
-import { FilePart, MAX_FILE_BYTES, MAX_FILE_WORDS, downloadFile, fetchFilePart, formatSize } from './files';
+import { FilePart, MAX_FILE_BYTES, MAX_FILE_WORDS, downloadFile, fetchFilePart, formatSize, nameFromURL } from './files';
 import { fromSummarySource, getSummaries } from './conversation';
 import { fetchServerChannel } from './dm';
 import { MAX_MCP_SERVERS, saveMcpServer } from './mcp';
@@ -159,16 +159,13 @@ const changeNickname = tool({
 
 const MAX_AVATAR_BYTES = 10 * 1024 * 1024; // 10MB, the most discord takes
 
-// an image in the sandbox, as it is. read as base64, since command output is text. throws if it can't be read
+// an image in the sandbox, as it is. throws if it can't be read, or is over the avatar limit
 async function readWorkspaceImage(path: string): Promise<Buffer> {
-  // one byte over the limit is read, so a file that's too big can be told apart from one that's exactly the limit
-  const { exit_code, stdout, stderr } = await sandboxExec('set -o pipefail; head -c "$MAX" -- "$FILE" | base64 -w0', {
-    env: { FILE: path, MAX: String(MAX_AVATAR_BYTES + 1) },
-    timeout: 30,
-    maxOutput: Math.ceil((MAX_AVATAR_BYTES + 1) / 3) * 4 + 100,
-  });
-  if (exit_code !== 0) throw new Error(stderr.trim().replace(/^head: /, '') || `reading it failed with code ${exit_code}`);
-  return Buffer.from(stdout, 'base64');
+  try {
+    return await sandboxReadFile(path, MAX_AVATAR_BYTES, 30);
+  } catch (error) {
+    throw error instanceof FileTooLargeError ? new Error(`it's over ${MAX_AVATAR_BYTES / (1024 * 1024)}MB`) : error;
+  }
 }
 
 const setAvatar = tool({
@@ -2851,6 +2848,125 @@ const viewRole = tool({
 });
 
 const MAX_SENDS_PER_REPLY = 5;
+// ==================== Sending files ====================
+// a file to post on Discord, read from the workspace or a url
+type OutgoingFile = { name: string, data: Buffer };
+
+const MAX_FILES_PER_MESSAGE = 10; // discord's limit
+const MAX_FILE_NAME_LENGTH = 100;
+const DEFAULT_UPLOAD_LIMIT = 10 * 1024 * 1024; // what a bot can upload in a DM, or a server without boosts
+
+// what each file sent may be at most: more in a server boosted to level 2 or 3, like for its members
+function uploadLimit(channel: ToolChannel): number {
+  if (channel.isDMBased()) return DEFAULT_UPLOAD_LIMIT;
+  if (channel.guild.premiumTier === GuildPremiumTier.Tier3) return 100 * 1024 * 1024;
+  if (channel.guild.premiumTier === GuildPremiumTier.Tier2) return 50 * 1024 * 1024;
+  return DEFAULT_UPLOAD_LIMIT;
+}
+
+// a file at a url, stopping as soon as it's too big, so a huge file is never downloaded in full
+async function fetchFileBytes(url: string, maxBytes: number): Promise<Buffer> {
+  const response = await fetch(url, { headers: { 'User-Agent': 'FooBar Discord bot' }, signal: AbortSignal.timeout(60_000) });
+  if (!response.ok) throw new Error(`the download responded with status ${response.status}`);
+  if (Number(response.headers.get('content-length')) > maxBytes) throw new FileTooLargeError();
+
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  for await (const chunk of response.body ?? []) { // throwing mid-loop cancels the rest of the download
+    length += chunk.length;
+    if (length > maxBytes) throw new FileTooLargeError();
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+
+const FILES_FIELD = zod.array(zod.object({
+  path: zod.string().optional().describe('Path of the file in your workspace, relative to /workspace. Give this or url'),
+  url: zod.string().optional().describe('Full URL of the file, including https://. Give this or path'),
+  name: zod.string().optional().describe('Name to give it on Discord, with its extension, e.g. chart.png. Defaults to its own name'),
+}));
+type FileInput = zod.infer<typeof FILES_FIELD>[number];
+
+/**
+ * Reads the files the model asked to send, each at most maxBytes. Workspace files only where there's a workspace this server can use,
+ * like read_file. Returns why not instead, worded to give to the model as-is
+ */
+async function loadOutgoingFiles(context: ReplyContext, inputs: FileInput[], maxBytes: number): Promise<OutgoingFile[] | string> {
+  const canUseWorkspace = isSandboxEnabled() && (isAttached(context.server_id) || !!context.dm); // a DM with the bot's owner always can
+  const files: OutgoingFile[] = [];
+  for (const input of inputs) {
+    const url = input.url?.trim();
+    const path = input.path?.trim();
+    // said for the file in question, so the model can fix that one, rather than repeating the same call
+    if (url && path) return `${path} has both a path and a url: give only one.`;
+    if (!url && !path) {
+      const named = input.name?.trim();
+      return named
+        ? `${named} has only a name: add the path of the file in your workspace (e.g. "scripts/${named}"), or its url. The name is only what it's called on Discord.`
+        : 'A file has neither a path nor a url: give the path of the file in your workspace, or its url.';
+    }
+    if (path && !canUseWorkspace) return isSandboxEnabled() ? DETACHED_MESSAGE : 'There\'s no workspace, so files have to be URLs.';
+
+    const source = path ?? url!;
+    // only the last part of a path or url, since Discord's names can't have folders
+    const name = (input.name?.trim() || (path ? path.split('/').filter(Boolean).pop() : nameFromURL(url!)) || 'file')
+      .replace(/[/\\]/g, '_').substring(0, MAX_FILE_NAME_LENGTH);
+    try {
+      const data = path ? await sandboxReadFile(path, maxBytes) : await fetchFileBytes(url!, maxBytes);
+      if (data.length === 0) return `${source} is empty.`;
+      files.push({ name, data });
+    } catch (error: any) {
+      if (error instanceof FileTooLargeError) return `${source} is over ${formatSize(maxBytes)}, the most that can be uploaded here.`;
+      if (error?.name === 'TimeoutError') return `Downloading ${source} timed out.`;
+      return `Couldn't read ${source}: ${error?.message ?? error}`;
+    }
+  }
+  return files;
+}
+
+// a note of what was sent, for the conversation, since the model never sees a message's attachments
+function filesNote(files: OutgoingFile[]): string {
+  return files.length > 0 ? `[sent ${files.length === 1 ? 'file' : 'files'}: ${files.map((file) => file.name).join(', ')}]` : '';
+}
+
+// the files attach_file has added to the reply being written, by its context. bound by generateReply, and only when its reply is posted
+const replyFiles = new WeakMap<ReplyContext, OutgoingFile[]>();
+function bindReplyFiles(context: ReplyContext, files: OutgoingFile[]): void {
+  replyFiles.set(context, files);
+}
+
+const attachFile = tool({
+  description: 'Attach files to your reply: images, videos, audio, documents, or anything else, from your workspace or a URL. '
+    + 'They\'re posted with your reply, and Discord shows images and videos inline. Use it to share something you made with run_command (a chart, an edited image, a rendered video...), '
+    + `or a file from the web. At most ${MAX_FILES_PER_MESSAGE} per reply, each up to ${formatSize(DEFAULT_UPLOAD_LIMIT)} (more in boosted servers). `
+    + 'To post files somewhere else, or when your reply isn\'t posted (a silent heartbeat), use send_message with files instead.',
+  inputExamples: [
+    { input: { files: [{ path: 'charts/messages-per-day.png' }] } },
+    { input: { files: [{ url: 'https://example.com/media/clip.mp4' }, { path: 'out/report.pdf', name: 'June report.pdf' }] } },
+  ],
+  inputSchema: zod.object({
+    files: FILES_FIELD.min(1).describe(`The files to attach, up to ${MAX_FILES_PER_MESSAGE}`),
+  }),
+  contextSchema: replyContextSchema,
+  execute: async (input: { files: FileInput[] }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', attached?: string[], message: string }> => {
+    const attached = replyFiles.get(context);
+    if (!attached) return { result: 'failure', message: 'Your reply isn\'t posted this time, so nothing can be attached to it. Use send_message with files instead.' };
+    if (attached.length + input.files.length > MAX_FILES_PER_MESSAGE) {
+      return { result: 'failure', message: `A reply can have at most ${MAX_FILES_PER_MESSAGE} files, and ${attached.length} ${attached.length === 1 ? 'is' : 'are'} already attached.` };
+    }
+
+    const channel = await resolveTextChannel(context);
+    if (typeof channel === 'string') return { result: 'failure', message: channel };
+    const files = await loadOutgoingFiles(context, input.files, uploadLimit(channel));
+    if (typeof files === 'string') return { result: 'failure', message: files };
+
+    // checked again, since another call may have attached some while these were read
+    if (attached.length + files.length > MAX_FILES_PER_MESSAGE) return { result: 'failure', message: `A reply can have at most ${MAX_FILES_PER_MESSAGE} files.` };
+    attached.push(...files);
+    return { result: 'success', attached: files.map((file) => file.name), message: `Attached ${files.map((file) => file.name).join(', ')} to your reply (${attached.length} in all).` };
+  },
+});
+
 const sendCounts = new WeakMap<ReplyContext, number>(); // send_message calls so far, per reply
 
 // a user's id, from a ref like [@2], a mention, or a plain id. the same lookup view_user and manage_role do
@@ -2887,19 +3003,23 @@ async function resolveUserDM(context: ReplyContext, userInput: string): Promise<
 const sendMessage = tool({
   description: 'Send a message to a channel in this server (in a DM with your owner, any server), or to someone\'s DMs, separate from your reply. Use it to post somewhere else, or to post more than one message. '
     + 'To DM someone, give user instead of channel: they have to be a member of this server. '
+    + 'It can carry files too (images, videos, anything), from your workspace or URLs, and then content can be left out. '
     + `Refs like [@2] and [#3] work the same as in your replies. At most ${MAX_SENDS_PER_REPLY} per reply.`,
   inputExamples: [
     { input: { channel: '[#3]', content: 'Movie night starts in 10 minutes! 🍿' } },
     { input: { user: '[@2]', content: 'Hey! Just a heads up, movie night got moved to Saturday.' } },
+    { input: { channel: '[#4]', content: 'This week\'s stats:', files: [{ path: 'charts/weekly.png' }] } },
   ],
   inputSchema: zod.object({
     channel: zod.string().optional().describe('Reference of the channel, e.g. [#3], or its id. Defaults to this channel. Leave out when giving user'),
     user: zod.string().optional().describe('To DM someone instead: reference of the user, e.g. [@2], or their id. Leave out channel when giving this'),
-    content: zod.string().describe('Content of the message. Long messages are split up'),
+    content: zod.string().optional().describe('Content of the message. Long messages are split up. Can be left out when sending files'),
+    files: FILES_FIELD.max(MAX_FILES_PER_MESSAGE).optional().describe(`Files to send with it, up to ${MAX_FILES_PER_MESSAGE}. They go on its last message`),
   }),
   contextSchema: replyContextSchema,
-  execute: async (input: { channel?: string, user?: string, content: string }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message_ids?: string[], message: string }> => {
-    if (!input.content.trim()) return { result: 'failure', message: 'The message is empty.' };
+  execute: async (input: { channel?: string, user?: string, content?: string, files?: FileInput[] }, { context }: { context: ReplyContext }): Promise<{ result: 'success' | 'failure', message_ids?: string[], message: string }> => {
+    const content = input.content?.trim() ? input.content : '';
+    if (!content && !input.files?.length) return { result: 'failure', message: 'The message is empty: give content, files, or both.' };
     if (input.channel?.trim() && input.user?.trim()) return { result: 'failure', message: 'Give either channel or user, not both.' };
 
     if (!countUse(sendCounts, context, MAX_SENDS_PER_REPLY)) return { result: 'failure', message: `You've already sent ${MAX_SENDS_PER_REPLY} messages this reply, the most allowed.` };
@@ -2908,18 +3028,29 @@ const sendMessage = tool({
     if (typeof channel === 'string') return { result: 'failure', message: channel };
     if (!channel.isSendable()) return { result: 'failure', message: 'I can\'t send messages in this channel.' };
 
+    const files = input.files?.length ? await loadOutgoingFiles(context, input.files, uploadLimit(channel)) : [];
+    if (typeof files === 'string') return { result: 'failure', message: files };
+
     try {
-      const chunks = await formatResponse(context.conversation_id, input.content);
+      const chunks = content ? await formatResponse(context.conversation_id, content) : [''];
       const messageIDs: string[] = [];
-      for (const chunk of chunks) {
-        // pings follow the subscribers of the server it's sent in, which from a DM can be any of them
-        const sent = await channel.send({ content: chunk, allowedMentions: chatbotMentions(serverOf(channel, context), chunk) }); // one at a time, so they arrive in order
+      for (const [i, chunk] of chunks.entries()) {
+        const attached = i === chunks.length - 1 ? files : [];
+        // pings follow the subscribers of the server it's sent in, which from a DM can be any of them. one at a time, so they arrive in order
+        const sent = await channel.send({
+          content: chunk || undefined,
+          files: attached.map((file) => new AttachmentBuilder(file.data, { name: file.name })),
+          allowedMentions: chatbotMentions(serverOf(channel, context), chunk),
+        });
         messageIDs.push(sent.id);
-        saveSentMessage(context, sent);
+        saveSentMessage(context, sent, [sent.content, filesNote(attached)].filter(Boolean).join('\n'));
       }
 
-      return { result: 'success', message_ids: messageIDs, message: `Sent ${messageIDs.length} message${messageIDs.length === 1 ? '' : 's'} in ${channelLabel(channel)}.` };
+      const sentFiles = files.length > 0 ? ` with ${files.length} file${files.length === 1 ? '' : 's'}` : '';
+      return { result: 'success', message_ids: messageIDs, message: `Sent ${messageIDs.length} message${messageIDs.length === 1 ? '' : 's'}${sentFiles} in ${channelLabel(channel)}.` };
     } catch (error: any) {
+      // 40005: the upload as a whole was too big for Discord, though each file fit
+      if (error?.code === 40005) return { result: 'failure', message: 'Discord turned the upload down as too large. Try sending fewer or smaller files at once.' };
       // 50007: Discord won't deliver it, e.g. they've turned off DMs from server members, or share no server with the bot
       if (error?.code === 50007) return { result: 'failure', message: 'They don\'t accept DMs from you, e.g. they\'ve turned off DMs from server members.' };
       return { result: 'failure', message: String(error?.message ?? error) };
@@ -3618,5 +3749,5 @@ const addMcpTool = tool({
   },
 });
 
-export { LocalTool };
-export default { addMcpTool, reactToMessage, changeNickname, setAvatar, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, createSkill, listSkills, viewSkill, editSkill, deleteSkill: deleteSkillTool, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, readFile, writeFile, editFile };
+export { LocalTool, OutgoingFile, MAX_FILES_PER_MESSAGE, bindReplyFiles, filesNote };
+export default { addMcpTool, reactToMessage, changeNickname, setAvatar, createReminder, editReminder, listReminders, viewReminder, removeReminder, createMemory, listMemories, searchMemories, viewMemory, editMemory, removeMemory, attachFile, createSkill, listSkills, viewSkill, editSkill, deleteSkill: deleteSkillTool, searchSummaries, fetchURL, viewImage: viewImageTool, viewImageCaptioned, xSearch, bluesky, blueskyAct, blueskyDMs, listCounters, counter, metacog, listHeartbeats, createHeartbeat, editHeartbeat, deleteHeartbeat, fetchChannel, searchChannel, fetchEmbed, searchUsers, listUsers, viewUser, viewRole, editRole, manageRole, deleteRole, sendMessage, deleteMessage, createEmbed, createThread, runCommand, readFile, writeFile, editFile };

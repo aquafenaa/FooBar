@@ -56,6 +56,48 @@ function sandboxExec(command: string, options: { stdin?: string, env?: Record<st
   });
 }
 
+class FileTooLargeError extends Error {}
+
+/**
+ * A file in the sandbox, as raw bytes, for sending it somewhere. Read straight from docker's stdout as a Buffer,
+ * rather than through sandboxExec, whose output is text. Throws FileTooLargeError past maxBytes, or an Error if it can't be read
+ */
+function sandboxReadFile(path: string, maxBytes: number, timeout = 60): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    // one byte over the limit is read, so a file that's too big can be told apart from one that's exactly the limit.
+    // the path goes in as a variable, so it's never parsed as bash
+    const child = spawn('docker', [
+      'exec', '-e', `FILE=${path}`, '-e', `MAX=${maxBytes + 1}`, SANDBOX_CONTAINER!,
+      'timeout', '-k', '5', String(timeout),
+      'bash', '-c', 'if [ -d "$FILE" ]; then echo "$FILE is a folder" >&2; exit 1; fi; head -c "$MAX" -- "$FILE"',
+    ]);
+
+    const chunks: Buffer[] = [];
+    let length = 0;
+    let stderr = '';
+    let tooLarge = false;
+    child.stdout.on('data', (chunk: Buffer) => {
+      length += chunk.length;
+      if (length > maxBytes) {
+        tooLarge = true;
+        child.kill('SIGKILL');
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-1000); });
+
+    const killTimer = setTimeout(() => child.kill('SIGKILL'), (timeout + 15) * 1000);
+    child.on('error', (error) => { clearTimeout(killTimer); reject(error); });
+    child.on('close', (code) => {
+      clearTimeout(killTimer);
+      if (tooLarge) reject(new FileTooLargeError(`${path} is too large`));
+      else if (code !== 0) reject(new Error(stderr.trim().replace(/^head: /, '') || `reading ${path} failed with code ${code}`));
+      else resolve(Buffer.concat(chunks));
+    });
+  });
+}
+
 // NOTES.md, which the model keeps so it can pick up where it left off. empty if there's no sandbox or no notes yet
 async function readNotes(): Promise<string> {
   if (!isSandboxEnabled()) return '';
@@ -70,4 +112,4 @@ async function readNotes(): Promise<string> {
   }
 }
 
-export { isSandboxEnabled, sandboxExec, readNotes, MAX_TIMEOUT };
+export { FileTooLargeError, isSandboxEnabled, sandboxExec, sandboxReadFile, readNotes, MAX_TIMEOUT };

@@ -1,6 +1,6 @@
 // heartbeats: prompts the chatbot is given on a schedule, so it can post on its own (e.g. a morning check-in), with no message to answer
 import cron from 'node-cron';
-import { Snowflake, SnowflakeUtil } from 'discord.js';
+import { AttachmentBuilder, Snowflake, SnowflakeUtil } from 'discord.js';
 
 import { discordClient } from '..';
 import { deleteConversation, deleteHeartbeat, getChatbot, getConversationMessages, getHeartbeat, getHeartbeatsByServer, insertConversationMessage, upsertDiscordUser } from '../data';
@@ -8,6 +8,7 @@ import { HeartbeatTable } from '../types/schema';
 import { estimateTokens } from '../utils';
 import { chatbotMentions, generateReply, isAllowedServer } from './chatbot';
 import { getVisibleToolResults, summarizeConversation } from './conversation';
+import { filesNote } from './tools';
 import { fetchServerChannel } from './dm';
 
 const MAX_BOT_HEARTBEATS = 10; // per server, for ones the bot scheduled itself, since each beat is a model call
@@ -83,7 +84,7 @@ async function runHeartbeat(serverID: Snowflake, heartbeatName: string, triggere
 
     // its own conversation, rather than the channel's. picked here, so it can be settled even if generating fails partway
     conversationID = `${channel.id}${SnowflakeUtil.generate().toString()}`;
-    const { chunks } = await generateReply(serverID, { channel, heartbeat, conversation_id: conversationID });
+    const { chunks, files } = await generateReply(serverID, { channel, heartbeat, conversation_id: conversationID });
 
     // a silent beat's reply isn't posted, but it's still saved as the bot's turn, so the summary has what it said it did
     if (heartbeat.silent) {
@@ -104,8 +105,14 @@ async function runHeartbeat(serverID: Snowflake, heartbeatName: string, triggere
       return;
     }
 
-    for (const chunk of chunks) {
-      const sent = await channel.send({ content: chunk, allowedMentions: chatbotMentions(serverID, chunk) }); // one at a time, so they arrive in order
+    for (const [i, chunk] of chunks.entries()) {
+      // files from attach_file go on the first message, like a reply's. one at a time, so they arrive in order
+      const attached = i === 0 ? files : [];
+      const sent = await channel.send({
+        content: chunk,
+        files: attached.map((file) => new AttachmentBuilder(file.data, { name: file.name })),
+        allowedMentions: chatbotMentions(serverID, chunk),
+      });
       // saved as the bot's turns, so the summary has what was actually posted
       insertConversationMessage({
         conversation_id: conversationID,
@@ -115,7 +122,7 @@ async function runHeartbeat(serverID: Snowflake, heartbeatName: string, triggere
         author_name: sent.author.displayName,
         user_id: upsertDiscordUser(sent.author),
         timestamp: sent.createdTimestamp,
-        message_content: chunk,
+        message_content: [chunk, filesNote(attached)].filter(Boolean).join('\n'),
         token_count: estimateTokens(chunk),
       });
     }

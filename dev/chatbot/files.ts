@@ -203,4 +203,4 @@ async function downloadFile(url: string): Promise<string> {
   return saveToSandbox(url, nameFromURL(url));
 }
 
-export { FilePart, KeptFile, MAX_FILE_BYTES, MAX_FILE_WORDS, describeFiles, withFiles, fetchFilePart, downloadFile, formatSize };
+export { FilePart, KeptFile, MAX_FILE_BYTES, MAX_FILE_WORDS, describeFiles, withFiles, fetchFilePart, downloadFile, formatSize, nameFromURL };
